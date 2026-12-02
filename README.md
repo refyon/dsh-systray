@@ -178,7 +178,7 @@ node scripts/check-frontend-lang.mjs       # 真实浏览器：7 个页面 × �
 
 ## 贡献
 
-欢迎 issue 与 pull request。动手前请先读 [CONTRIBUTING.md](CONTRIBUTING.md)：里面有开发环境、提交前必须跑的四条检查，以及本项目「代码注释与提交信息用中文、界面文案走 i18n」的约定。
+欢迎 issue 与 pull request。提交前请跑通「构建」与「测试」两节的检查；代码注释与提交信息用中文，界面文案走 i18n。
 
 - 缺陷 / 功能建议：[新建 issue](https://github.com/refyon/dsh-systray/issues/new/choose)（已提供模板）
 - 使用问题、想法与配置分享：[Discussions](https://github.com/refyon/dsh-systray/discussions)

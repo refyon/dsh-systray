@@ -1,5 +1,5 @@
 name: Documentation problem
-description: Something in the README, SECURITY.md, CONTRIBUTING.md or the website is wrong or missing
+description: Something in the README, SECURITY.md, DESIGN.md or the website is wrong or missing
 labels: [documentation]
 body:
   - type: markdown
@@ -15,7 +15,6 @@ body:
         - README.md (简体中文)
         - README.en.md (English)
         - SECURITY.md
-        - CONTRIBUTING.md
         - DESIGN.md (docs/DESIGN.md)
         - RELEASE_NOTES.md
         - Website (refyon.github.io/dsh-systray)

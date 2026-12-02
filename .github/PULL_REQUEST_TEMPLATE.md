@@ -27,4 +27,3 @@ Platforms you tested on:
 - [ ] New user-facing strings go through the i18n layer (both `zh` and `en`), not inline
 - [ ] Behaviour that is fixed or added is covered by a test
 - [ ] No machine-specific absolute paths, credentials or personal data in the diff
-- [ ] `CONTRIBUTING.md` checks understood; anything not verified is called out above

@@ -178,7 +178,7 @@ Yes. This app is only a launcher: Harness lives in the harness directory and its
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: it covers the development setup, the four checks to run before opening a pull request, and the house rules (comments and commit subjects are in Chinese; user-facing strings go through the i18n layer).
+Issues and pull requests are welcome. Run the checks in the Building and Testing sections before opening a pull request; code comments and commit subjects are in Chinese, and user-facing strings go through the i18n layer.
 
 - Bugs and feature requests: [open an issue](https://github.com/refyon/dsh-systray/issues/new/choose) (templates provided)
 - Setup questions, ideas and setups to show off: [Discussions](https://github.com/refyon/dsh-systray/discussions)
