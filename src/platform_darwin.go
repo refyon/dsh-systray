@@ -350,7 +350,8 @@ func startServer() (bool, <-chan error) {
 	}
 	cmd.Stdin = nil
 
-	from := logSizeOrZero() // 本次启动前的日志长度（访问链接优先从 server.log 捕获，见 captureStartedTokenURL）
+	serverFrom := serverLogSizeOrZero() // spawn 前的服务日志长度：tail 从这里开始，避免重放历史
+	from := logSizeOrZero()             // 本次启动前的日志长度（访问链接优先从 server.log 捕获，见 captureStartedTokenURL）
 	if err := cmd.Start(); err != nil {
 		if logFile != nil {
 			_ = logFile.Close()
@@ -361,7 +362,7 @@ func startServer() (bool, <-chan error) {
 	if logFile != nil {
 		_ = logFile.Close() // 子进程已持有自己的副本
 	}
-	startServerLogTail(false) // 把服务输出并回统一日志（行前缀 [server]）
+	startServerLogTailAt(serverFrom) // 从 spawn 前偏移开始，只并本次新输出（行前缀 [server]）
 	serverCmd = cmd
 	serverStartGen.Add(1) // 新代次：仍在观察旧进程的启动校验据此让位
 	gen := serverStartGen.Load()
@@ -379,7 +380,7 @@ func startServer() (bool, <-chan error) {
 		noteServerExit(gen, err) // 意外退出（含 DSH 自请求重启）交给守护快速拉起，见 service_supervisor.go
 	}()
 	log.Printf("server started, pid=%d", cmd.Process.Pid)
-	go captureStartedTokenURL(from) // 捕获本次启动打印的访问链接（含新 token）缓存备后用
+	go captureStartedTokenURL(from, serverFrom) // 捕获本次启动打印的访问链接（含新 token）缓存备后用
 	return true, exitCh
 }
 

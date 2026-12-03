@@ -91,7 +91,7 @@ func TestServerLogTailMergesIntoUnifiedLog(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte("dsh web: http://127.0.0.1:18080/?token=T1\npartial line"), 0o644); err != nil {
 		t.Fatalf("写入 server.log 失败: %v", err)
 	}
-	startServerLogTail(false)
+	startServerLogTailAt(0)
 	waitFor(t, 3*time.Second, func() bool { return strings.Contains(readUnified(), "token=T1") })
 	if got := readUnified(); !strings.Contains(got, "[server]") {
 		t.Fatalf("统一日志应带 [server] 前缀，实际：%s", got)
@@ -122,6 +122,50 @@ func TestServerLogTailMergesIntoUnifiedLog(t *testing.T) {
 	if after := readUnified(); after != before {
 		t.Fatalf("停机后不该继续并入：%q → %q", before, after)
 	}
+}
+
+// TestServerLogTailSkipsHistoryBeforeOffset 新拉起服务时只并 spawn 后的输出：
+// 偏移之前的旧内容（上一次运行的 server.log）不重放进统一日志。
+func TestServerLogTailSkipsHistoryBeforeOffset(t *testing.T) {
+	dir := t.TempDir()
+	oldLogDir, oldFile := logDir, unifiedFile
+	logDir = dir
+	unifiedFile = nil
+	t.Cleanup(func() {
+		stopServerLogTail()
+		if unifiedFile != nil {
+			_ = unifiedFile.Close()
+		}
+		logDir, unifiedFile = oldLogDir, oldFile
+	})
+	if err := initUnifiedLog(); err != nil {
+		t.Fatalf("初始化统一日志失败: %v", err)
+	}
+	readUnified := func() string {
+		data, err := os.ReadFile(unifiedLogPath())
+		if err != nil {
+			return ""
+		}
+		return string(data)
+	}
+
+	logPath := serverLogPath()
+	if err := os.WriteFile(logPath, []byte("old line\n"), 0o644); err != nil {
+		t.Fatalf("写入历史 server.log 失败: %v", err)
+	}
+	serverFrom := serverLogSizeOrZero() // spawn 前偏移：历史行到此为止
+	startServerLogTailAt(serverFrom)
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("追加失败: %v", err)
+	}
+	_, _ = f.WriteString("new line\n")
+	_ = f.Close()
+	waitFor(t, 3*time.Second, func() bool { return strings.Contains(readUnified(), "new line") })
+	if got := readUnified(); strings.Contains(got, "old line") {
+		t.Fatalf("偏移前的历史行不应被重放：%s", got)
+	}
+	stopServerLogTail()
 }
 
 // appendFile 测试辅助：追加一行到文件。

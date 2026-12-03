@@ -78,6 +78,16 @@ var (
 // startServerLogTail 开始把服务输出文件的新内容并入统一日志（重复调用先停旧的）。
 // fromEnd=true 时从当前文件末尾开始（沿用先前进程启动的服务：只并新输出，不重放历史）。
 func startServerLogTail(fromEnd bool) {
+	var offset int64
+	if fromEnd {
+		offset = serverLogSizeOrZero()
+	}
+	startServerLogTailAt(offset)
+}
+
+// startServerLogTailAt 从指定字节偏移开始 tail。新拉起服务时偏移取 spawn 前的 server.log
+// 大小（见 startServer），避免把上一次运行的输出重放进统一日志。
+func startServerLogTailAt(offset int64) {
 	stopServerLogTail()
 	p := serverLogPath()
 	if p == "" {
@@ -91,8 +101,18 @@ func startServerLogTail(fromEnd bool) {
 
 	go func() {
 		defer close(done)
-		tailServerLog(p, fromEnd, cancel)
+		tailServerLog(p, offset, cancel)
 	}()
+}
+
+// serverLogSizeOrZero 服务输出文件当前大小（不存在/不可读返回 0）。
+func serverLogSizeOrZero() int64 {
+	if p := serverLogPath(); p != "" {
+		if fi, err := os.Stat(p); err == nil {
+			return fi.Size()
+		}
+	}
+	return 0
 }
 
 // stopServerLogTail 停止 tail 并补出残留半行（进程退出/托盘退出时调用）。
@@ -110,11 +130,10 @@ func stopServerLogTail() {
 
 // tailServerLog tail 主循环：只在文件增长时读取新内容，按行改写成统一日志格式。
 // 文件被轮转/截断（长度小于已读偏移）时回到文件开头重读。
-func tailServerLog(path string, fromEnd bool, cancel <-chan struct{}) {
+func tailServerLog(path string, offset int64, cancel <-chan struct{}) {
 	w := newModuleLogWriter("server")
-	var offset int64
-	if fi, err := os.Stat(path); err == nil && fromEnd {
-		offset = fi.Size()
+	if offset < 0 {
+		offset = 0
 	}
 	ticker := time.NewTicker(serverLogTailInterval)
 	defer ticker.Stop()

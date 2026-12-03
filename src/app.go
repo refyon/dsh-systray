@@ -1620,15 +1620,10 @@ func shotTokenURL() string {
 // 日志扫描，前端据 TokenFound 显示警告与解除指引。
 //
 // 服务输出先落 server.log、再由托盘 tail 并回统一日志（见 server_log.go），因此优先直接读
-// server.log（权威来源、不依赖 tail 时序），读不到再回退统一日志。
-func captureStartedTokenURL(from int64) {
+// server.log（权威来源、不依赖 tail 时序），读不到再回退统一日志。serverFrom 是 spawn 前的
+// server.log 长度（由 startServer 传入），只解析本次启动之后写入的输出。
+func captureStartedTokenURL(from, serverFrom int64) {
 	deadline := time.Now().Add(30 * time.Second)
-	serverFrom := int64(0)
-	if p := serverLogPath(); p != "" {
-		if fi, err := os.Stat(p); err == nil {
-			serverFrom = fi.Size()
-		}
-	}
 	for time.Now().Before(deadline) {
 		if p := serverLogPath(); p != "" {
 			if u, ok := findLatestTokenURL(p, serverFrom); ok {
