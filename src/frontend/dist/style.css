@@ -1155,3 +1155,14 @@ input { font-family: inherit; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+#syncv2-account-name {
+  overflow-wrap: anywhere;
+}
+/* 服务同步 / 文件同步并入网盘同步卡：去掉子卡边框，仅保留分节线 */
+.syncv2-section {
+  border-top: 1px solid var(--border);
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+}
+#syncv2-hint-row:has(.sync-hint:empty) { display: none; }

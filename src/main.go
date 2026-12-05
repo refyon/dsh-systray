@@ -127,6 +127,17 @@ type appConfig struct {
 	TrustedHosts []string `json:"trustedHosts,omitempty"`
 	// AccountAPIBase 账号同步服务地址；空 = 内置正式域名（见 account.go 的 defaultAccountAPIBase）。
 	AccountAPIBase string `json:"accountApiBase,omitempty"`
+	// 同步 v2：Provider 选择与公开配置。token/应用密码不写这里，见 sync-credentials.json。
+	SyncProvider         string `json:"syncProvider,omitempty"`
+	SyncOneDriveClientID string `json:"syncOneDriveClientId,omitempty"`
+	SyncOneDriveTenant   string `json:"syncOneDriveTenant,omitempty"`
+	SyncOneDriveRedirect string `json:"syncOneDriveRedirect,omitempty"`
+	SyncCloudflareURL    string `json:"syncCloudflareUrl,omitempty"`
+	SyncAccountID        string `json:"syncAccountId,omitempty"`
+	SyncAccountName      string `json:"syncAccountName,omitempty"`
+	SyncAccountEmail     string `json:"syncAccountEmail,omitempty"`
+	SyncLegacyPending    bool   `json:"syncLegacyCleanupPending,omitempty"`
+	SyncDeviceID         string `json:"syncDeviceId,omitempty"`
 	// Proxy 出网代理（见 netproxy.go）：
 	//   auto（默认）  自动：显式地址 > HTTP_PROXY/HTTPS_PROXY 环境变量 > Windows 系统代理 > 直连
 	//   direct        强制直连，忽略环境变量与系统代理
@@ -227,6 +238,34 @@ func applyConfigFile(cfg *appConfig, path string) {
 	if v := strings.TrimSpace(f.AccountAPIBase); v != "" {
 		cfg.AccountAPIBase = v
 	}
+	if v := strings.TrimSpace(f.SyncProvider); v != "" {
+		cfg.SyncProvider = v
+	}
+	if v := strings.TrimSpace(f.SyncOneDriveClientID); v != "" {
+		cfg.SyncOneDriveClientID = v
+	}
+	if v := strings.TrimSpace(f.SyncOneDriveTenant); v != "" {
+		cfg.SyncOneDriveTenant = v
+	}
+	if v := strings.TrimSpace(f.SyncOneDriveRedirect); v != "" {
+		cfg.SyncOneDriveRedirect = v
+	}
+	if v := strings.TrimSpace(f.SyncCloudflareURL); v != "" {
+		cfg.SyncCloudflareURL = v
+	}
+	if v := strings.TrimSpace(f.SyncAccountID); v != "" {
+		cfg.SyncAccountID = v
+	}
+	if v := strings.TrimSpace(f.SyncAccountName); v != "" {
+		cfg.SyncAccountName = v
+	}
+	if v := strings.TrimSpace(f.SyncAccountEmail); v != "" {
+		cfg.SyncAccountEmail = v
+	}
+	cfg.SyncLegacyPending = f.SyncLegacyPending
+	if v := strings.TrimSpace(f.SyncDeviceID); v != "" {
+		cfg.SyncDeviceID = v
+	}
 	// proxy 支持显式 "direct"/"auto"（不能被「空串即忽略」的写法吞掉，故不加非空判断）。
 	if v := strings.TrimSpace(f.Proxy); v != "" {
 		cfg.Proxy = v
@@ -312,19 +351,29 @@ var accountAPIBaseGlobal string
 // trustedHosts 与待应用插件变更。集中一处后新增字段不会再漏（proxy 即借此接入）。
 func currentConfig() appConfig {
 	return appConfig{
-		Port:              port,
-		HarnessDir:        harnessDir,
-		StartupTimeoutSec: int(startupTimeout / time.Second),
-		UpdateMirror:      updateMirrorOverride,
-		MirrorBase:        mirrorBase,
-		HarnessPrerelease: harnessPrereleaseOverride,
-		Language:          langPref,
-		TrustedHosts:      trustedHosts,
-		AccountAPIBase:    accountAPIBaseGlobal,
-		Proxy:             proxyConfigValueOf(),
-		PendingPluginOps:  pluginPendingOps(),
-		LaunchTarget:      launchTargetPref,
-		LaunchMismatchAck: launchMismatchAck,
+		Port:                 port,
+		HarnessDir:           harnessDir,
+		StartupTimeoutSec:    int(startupTimeout / time.Second),
+		UpdateMirror:         updateMirrorOverride,
+		MirrorBase:           mirrorBase,
+		HarnessPrerelease:    harnessPrereleaseOverride,
+		Language:             langPref,
+		TrustedHosts:         trustedHosts,
+		AccountAPIBase:       accountAPIBaseGlobal,
+		Proxy:                proxyConfigValueOf(),
+		PendingPluginOps:     pluginPendingOps(),
+		LaunchTarget:         launchTargetPref,
+		LaunchMismatchAck:    launchMismatchAck,
+		SyncProvider:         syncProviderPref,
+		SyncOneDriveClientID: syncOneDriveClientID,
+		SyncOneDriveTenant:   syncOneDriveTenant,
+		SyncOneDriveRedirect: syncOneDriveRedirect,
+		SyncCloudflareURL:    syncCloudflareURL,
+		SyncAccountID:        syncAccountID,
+		SyncAccountName:      syncAccountName,
+		SyncAccountEmail:     syncAccountEmail,
+		SyncLegacyPending:    syncV2LegacyCleanupPending.Load(),
+		SyncDeviceID:         syncDeviceID,
 	}
 }
 
@@ -687,6 +736,8 @@ func main() {
 	initAccountState()
 	// 文件同步清单（filesync.json）：同样只读载入，联网与扫描在后台循环里做。
 	initFileSyncState()
+	// 同步 v2：Provider 选择与公开配置；凭据文件在首次创建 Manager 时载入。
+	loadSyncV2Config(cfg)
 
 	// 自愈历史自启动项：旧版本注册的自启动条目未带 --autostart 参数，或残留
 	// 「裸二进制直接 exec」形态（macOS 上因缺 bundle 上下文导致开机自启失效），
@@ -814,10 +865,13 @@ func main() {
 // onStartup Wails 应用启动回调：建立上下文、启动 macOS 托盘、开始后台服务编排。
 func onStartup(ctx context.Context) {
 	appCtx = ctx
-	loadStartupPendingPluginOps()       // 跨托盘重启保留「待应用变更未生效」提示（逐条校验后载入）
-	revalidatePendingApplyOnStartup()   // 同步待生效集合按本机现状重校验（上次应用中途退出的自愈）
-	startAccountBackground(ctx)         // 启动自动登录校验 + 每 20 分钟一次的后台同步检查（需求④⑤）
-	startFileSyncBackground(ctx)        // 文件同步：每 60 秒扫描本机，有变更或超时即上传/对账
+	loadStartupPendingPluginOps()     // 跨托盘重启保留「待应用变更未生效」提示（逐条校验后载入）
+	revalidatePendingApplyOnStartup() // 同步待生效集合按本机现状重校验（上次应用中途退出的自愈）
+	startAccountBackground(ctx)       // 启动自动登录校验 + 每 20 分钟一次的后台同步检查（需求④⑤）
+	startFileSyncBackground(ctx)      // 文件同步：每 60 秒扫描本机，有变更或超时即上传/对账
+	syncV2StartupPending.Store(true)
+	syncV2RestoreBackground(ctx)        // 同步 v2：恢复网盘登录态（不阻塞启动）
+	startSyncV2SettingsBackground(ctx)  // 同步 v2：设置项每 20 分钟检查一次
 	startServiceWatchdog(ctx, nil, nil) // 服务存活看门狗：静默死亡（如沿用的服务）自动拉起
 	if runtime.GOOS == "darwin" {
 		// 系统关机/注销/重启回调须在托盘启动前注册，避免通知竞态丢失。

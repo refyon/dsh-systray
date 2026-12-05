@@ -1,0 +1,228 @@
+package cloudsync
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func newTestProvider(t *testing.T) (*FakeProvider, ObjectStore) {
+	t.Helper()
+	p := NewFakeProvider()
+	store, err := p.Store(context.Background(), TokenSet{AccessToken: "test-access"})
+	if err != nil {
+		t.Fatalf("Store: %v", err)
+	}
+	return p, store
+}
+
+func newTestSpace(t *testing.T, store ObjectStore, device string, ms int64) *Space {
+	t.Helper()
+	sp, err := NewSpace(store, device, fixedClock(device, ms))
+	if err != nil {
+		t.Fatalf("NewSpace: %v", err)
+	}
+	if err := sp.Ensure(context.Background()); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	return sp
+}
+
+func mustAppend(t *testing.T, sp *Space, ops ...Op) {
+	t.Helper()
+	if err := sp.AppendOps(context.Background(), ops); err != nil {
+		t.Fatalf("AppendOps: %v", err)
+	}
+}
+
+func TestSpaceBlobDedupAndVerify(t *testing.T) {
+	_, store := newTestProvider(t)
+	sp := newTestSpace(t, store, "dev-a", 1000)
+	ctx := context.Background()
+
+	h1, err := sp.PutBlob(ctx, []byte("hello"))
+	if err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	h2, err := sp.PutBlob(ctx, []byte("hello"))
+	if err != nil {
+		t.Fatalf("PutBlob second: %v", err)
+	}
+	if h1 != h2 {
+		t.Fatalf("hash changed: %s != %s", h1, h2)
+	}
+	objects, err := store.List(ctx, SpaceRoot+"/blobs/")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(objects) != 1 {
+		t.Fatalf("blob count = %d, want 1", len(objects))
+	}
+	data, err := sp.GetBlob(ctx, h1)
+	if err != nil || !bytes.Equal(data, []byte("hello")) {
+		t.Fatalf("GetBlob = %q, %v", data, err)
+	}
+	if _, err := sp.GetBlob(ctx, strings.Repeat("0", 64)); !isNotFound(err) {
+		t.Fatalf("missing blob error = %v, want not found", err)
+	}
+}
+
+func TestSpaceOpLogConverges(t *testing.T) {
+	_, store := newTestProvider(t)
+	a := newTestSpace(t, store, "dev-a", 1000)
+	b := newTestSpace(t, store, "dev-b", 1000)
+	ctx := context.Background()
+
+	opA := a.NewOp(OpAddEntry, "entry-a")
+	opA.Name = "a.txt"
+	opA.Kind = EntryKindFile
+	mustAppend(t, a, opA)
+
+	opB := b.NewOp(OpAddEntry, "entry-b")
+	opB.Name = "b.txt"
+	opB.Kind = EntryKindFile
+	mustAppend(t, b, opB)
+
+	fromA, err := a.LoadOps(ctx)
+	if err != nil {
+		t.Fatalf("LoadOps A: %v", err)
+	}
+	fromB, err := b.LoadOps(ctx)
+	if err != nil {
+		t.Fatalf("LoadOps B: %v", err)
+	}
+	if len(fromA) != 2 || len(fromB) != 2 {
+		t.Fatalf("op counts = %d/%d, want 2/2", len(fromA), len(fromB))
+	}
+	if fromA[0].OpID != fromB[0].OpID || fromA[1].OpID != fromB[1].OpID {
+		t.Fatalf("op order differs: %+v vs %+v", fromA, fromB)
+	}
+
+	blob, err := a.PutBlob(ctx, []byte("payload"))
+	if err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	put := a.NewOp(OpPutFile, "entry-a")
+	put.RelPath = "a.txt"
+	put.Blob = blob
+	put.Size = int64(len("payload"))
+	put.MTime = 123
+	mustAppend(t, a, put)
+
+	merged, err := b.LoadOps(ctx)
+	if err != nil {
+		t.Fatalf("LoadOps B after put: %v", err)
+	}
+	if len(merged) != 3 {
+		t.Fatalf("merged ops = %d, want 3", len(merged))
+	}
+	got, err := b.GetBlob(ctx, blob)
+	if err != nil || string(got) != "payload" {
+		t.Fatalf("blob = %q, %v", got, err)
+	}
+}
+
+func TestSpaceEmptyLogsAndSettings(t *testing.T) {
+	_, store := newTestProvider(t)
+	sp := newTestSpace(t, store, "dev-a", 1000)
+	ops, err := sp.LoadOps(context.Background())
+	if err != nil || len(ops) != 0 {
+		t.Fatalf("LoadOps empty = %+v, %v", ops, err)
+	}
+	ss, err := NewSettingsStore(sp)
+	if err != nil {
+		t.Fatalf("NewSettingsStore: %v", err)
+	}
+	merged, err := ss.ReadMerged(context.Background())
+	if err != nil || len(merged) != 0 {
+		t.Fatalf("ReadMerged empty = %+v, %v", merged, err)
+	}
+}
+
+func TestSpaceRejectsForeignDevice(t *testing.T) {
+	_, store := newTestProvider(t)
+	a := newTestSpace(t, store, "dev-a", 1000)
+	op := Op{OpID: "x", HLC: HLC{Wall: 1, Device: "dev-b"}, Type: OpRemoveEntry, EntryID: "e"}
+	if err := a.AppendOps(context.Background(), []Op{op}); err == nil {
+		t.Fatal("expected foreign-device error")
+	}
+}
+
+func TestCopySpaceToNewBackend(t *testing.T) {
+	_, srcStore := newTestProvider(t)
+	_, dstStore := newTestProvider(t)
+	ctx := context.Background()
+
+	a := newTestSpace(t, srcStore, "dev-a", 1000)
+	op := a.NewOp(OpAddEntry, "entry-a")
+	op.Name = "a.txt"
+	op.Kind = EntryKindFile
+	mustAppend(t, a, op)
+	blob, err := a.PutBlob(ctx, []byte("payload"))
+	if err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	put := a.NewOp(OpPutFile, "entry-a")
+	put.RelPath = "a.txt"
+	put.Blob = blob
+	put.Size = int64(len("payload"))
+	mustAppend(t, a, put)
+
+	if _, err := CopyObjects(ctx, srcStore, dstStore, SpaceRoot); err != nil {
+		t.Fatalf("CopyObjects: %v", err)
+	}
+	c := newTestSpace(t, dstStore, "dev-c", 2000)
+	ops, err := c.LoadOps(ctx)
+	if err != nil {
+		t.Fatalf("LoadOps copied: %v", err)
+	}
+	if len(ops) != 2 {
+		t.Fatalf("copied ops = %d, want 2", len(ops))
+	}
+	got, err := c.GetBlob(ctx, blob)
+	if err != nil || string(got) != "payload" {
+		t.Fatalf("copied blob = %q, %v", got, err)
+	}
+
+	next := c.NewOp(OpRemoveFile, "entry-a")
+	next.RelPath = "a.txt"
+	mustAppend(t, c, next)
+	all, err := c.LoadOps(ctx)
+	if err != nil {
+		t.Fatalf("LoadOps destination: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("destination ops = %d, want 3", len(all))
+	}
+	old, err := a.LoadOps(ctx)
+	if err != nil {
+		t.Fatalf("LoadOps old backend: %v", err)
+	}
+	if len(old) != 2 {
+		t.Fatalf("old backend ops = %d, want 2 (no automatic cross-backend replication)", len(old))
+	}
+}
+
+func TestSortOpsDedupesAndOrders(t *testing.T) {
+	ops := []Op{
+		{OpID: "b", HLC: HLC{Wall: 2, Device: "a"}, Type: OpRemoveEntry, EntryID: "e"},
+		{OpID: "a", HLC: HLC{Wall: 1, Device: "a"}, Type: OpRemoveEntry, EntryID: "e"},
+		{OpID: "a", HLC: HLC{Wall: 1, Device: "a"}, Type: OpRemoveEntry, EntryID: "e"},
+	}
+	got := SortOps(ops)
+	if len(got) != 2 || got[0].OpID != "a" || got[1].OpID != "b" {
+		t.Fatalf("SortOps = %+v", got)
+	}
+}
+
+func TestTokenSetStringRedacts(t *testing.T) {
+	token := TokenSet{AccessToken: "secret-access-token", RefreshToken: "secret-refresh-token"}
+	if got := token.String(); strings.Contains(got, "secret") || strings.Contains(got, "token") {
+		t.Fatalf("TokenSet.String leaked: %q", got)
+	}
+	if _, err := json.Marshal(token); err == nil {
+		t.Fatal("TokenSet must refuse JSON serialization")
+	}
+}

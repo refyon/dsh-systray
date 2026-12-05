@@ -1,0 +1,276 @@
+package cloudsync
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// SpaceRoot 是所有后端上的同步根目录名。
+	SpaceRoot   = ".dsh-systray"
+	SpaceSchema = 1
+)
+
+type SpaceInfo struct {
+	Schema    int    `json:"schema"`
+	SpaceID   string `json:"spaceId"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// Space 把 op-log、blob 与设置文件映射到任意 ObjectStore。
+type Space struct {
+	store    ObjectStore
+	deviceID string
+	clock    *Clock
+	mu       sync.Mutex
+}
+
+func NewSpace(store ObjectStore, deviceID string, clock *Clock) (*Space, error) {
+	if store == nil {
+		return nil, fmt.Errorf("%w: nil store", ErrInvalidInput)
+	}
+	if strings.TrimSpace(deviceID) == "" {
+		return nil, fmt.Errorf("%w: empty device id", ErrInvalidInput)
+	}
+	if clock == nil {
+		clock = NewClock(deviceID, time.Now)
+	}
+	return &Space{store: store, deviceID: deviceID, clock: clock}, nil
+}
+
+func (s *Space) DeviceID() string   { return s.deviceID }
+func (s *Space) Clock() *Clock      { return s.clock }
+func (s *Space) Store() ObjectStore { return s.store }
+
+func (s *Space) Root() string { return SpaceRoot }
+
+func (s *Space) path(parts ...string) string {
+	out := SpaceRoot
+	for _, part := range parts {
+		part = strings.Trim(part, "/")
+		if part == "" {
+			continue
+		}
+		out += "/" + part
+	}
+	return out
+}
+
+func (s *Space) Ensure(ctx context.Context) error {
+	infoPath := s.path("space.json")
+	if _, err := s.store.Stat(ctx, infoPath); err == nil {
+		return nil
+	} else if !isNotFound(err) {
+		return err
+	}
+	id, err := randomHex(16)
+	if err != nil {
+		return err
+	}
+	info := SpaceInfo{Schema: SpaceSchema, SpaceID: id, CreatedAt: time.Now().UnixMilli()}
+	data, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	return s.store.Put(ctx, infoPath, bytes.NewReader(data), int64(len(data)), time.Now())
+}
+
+func (s *Space) ReadInfo(ctx context.Context) (SpaceInfo, error) {
+	var info SpaceInfo
+	r, err := s.store.Get(ctx, s.path("space.json"))
+	if err != nil {
+		return info, err
+	}
+	data, err := readAllLimit(r, 1<<20)
+	if err != nil {
+		return info, err
+	}
+	if err := json.Unmarshal(data, &info); err != nil {
+		return SpaceInfo{}, fmt.Errorf("cloudsync: decode space info: %w", err)
+	}
+	if info.Schema != SpaceSchema {
+		return SpaceInfo{}, fmt.Errorf("%w: unsupported space schema %d", ErrInvalidInput, info.Schema)
+	}
+	return info, nil
+}
+
+func (s *Space) LoadOps(ctx context.Context) ([]Op, error) {
+	prefix := s.path("logs") + "/"
+	objects, err := s.store.List(ctx, prefix)
+	if err != nil {
+		if isNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var ops []Op
+	for _, obj := range objects {
+		if !strings.HasSuffix(obj.Path, ".json") {
+			continue
+		}
+		r, err := s.store.Get(ctx, obj.Path)
+		if err != nil {
+			return nil, err
+		}
+		data, err := readAllLimit(r, 16<<20)
+		if err != nil {
+			return nil, err
+		}
+		var segment []Op
+		if err := json.Unmarshal(data, &segment); err != nil {
+			return nil, fmt.Errorf("cloudsync: decode op segment %s: %w", obj.Path, err)
+		}
+		for _, op := range segment {
+			if err := op.Validate(); err != nil {
+				return nil, fmt.Errorf("cloudsync: invalid op in %s: %w", obj.Path, err)
+			}
+			s.clock.Observe(op.HLC)
+			ops = append(ops, op)
+		}
+	}
+	return SortOps(ops), nil
+}
+
+func (s *Space) AppendOps(ctx context.Context, ops []Op) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	for _, op := range ops {
+		if err := op.Validate(); err != nil {
+			return err
+		}
+		if op.HLC.Device != s.deviceID {
+			return fmt.Errorf("%w: op device %q does not match space device %q", ErrInvalidInput, op.HLC.Device, s.deviceID)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ops = SortOps(ops)
+	data, err := json.Marshal(ops)
+	if err != nil {
+		return err
+	}
+	name, err := randomHex(8)
+	if err != nil {
+		return err
+	}
+	segment := fmt.Sprintf("%d-%s.json", time.Now().UnixNano(), name)
+	objPath := s.path("logs", safeSegment(s.deviceID), segment)
+	return s.store.Put(ctx, objPath, bytes.NewReader(data), int64(len(data)), time.Now())
+}
+
+func (s *Space) NewOp(typ OpType, entryID string) Op {
+	h := s.clock.Now()
+	return Op{OpID: s.newOpID(h), HLC: h, Type: typ, EntryID: entryID}
+}
+
+func (s *Space) newOpID(h HLC) string {
+	suffix, _ := randomHex(8)
+	return fmt.Sprintf("%s-%d-%d-%s", safeSegment(s.deviceID), h.Wall, h.Counter, suffix)
+}
+
+func (s *Space) PutBlob(ctx context.Context, data []byte) (string, error) {
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:])
+	objPath := s.path("blobs", hash)
+	if _, err := s.store.Stat(ctx, objPath); err == nil {
+		return hash, nil
+	} else if !isNotFound(err) {
+		return "", err
+	}
+	if err := s.store.Put(ctx, objPath, bytes.NewReader(data), int64(len(data)), time.Now()); err != nil {
+		return "", err
+	}
+	return hash, nil
+}
+
+func (s *Space) GetBlob(ctx context.Context, hash string) ([]byte, error) {
+	if !validBlobHash(hash) {
+		return nil, fmt.Errorf("%w: invalid blob hash", ErrInvalidInput)
+	}
+	r, err := s.store.Get(ctx, s.path("blobs", hash))
+	if err != nil {
+		return nil, err
+	}
+	data, err := readAllLimit(r, 64<<20)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sum[:]); got != hash {
+		return nil, fmt.Errorf("%w: blob %s hash mismatch (got %s)", ErrInvalidInput, hash, got)
+	}
+	return data, nil
+}
+
+// CopyObjects 把 src 前缀下的对象复制到 dst，用于换后端时迁移 SyncSpace。
+func CopyObjects(ctx context.Context, src, dst ObjectStore, prefix string) (int, error) {
+	objects, err := src.List(ctx, prefix)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, obj := range objects {
+		r, err := src.Get(ctx, obj.Path)
+		if err != nil {
+			return count, err
+		}
+		data, err := readAllLimit(r, 64<<20)
+		if err != nil {
+			return count, err
+		}
+		if err := dst.Put(ctx, obj.Path, bytes.NewReader(data), int64(len(data)), obj.ModTime); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+func isNotFound(err error) bool {
+	return errors.Is(err, ErrNotFound)
+}
+
+func readAllLimit(r io.ReadCloser, limit int64) ([]byte, error) {
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: object exceeds %d bytes", ErrInvalidInput, limit)
+	}
+	return data, nil
+}
+
+func randomHex(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func safeSegment(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "device"
+	}
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
+			return '_'
+		}
+		return r
+	}, s)
+}

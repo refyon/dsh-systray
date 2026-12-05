@@ -38,7 +38,7 @@ func (a *App) FilesAdd(kind string) (FileSyncStatusInfo, error) {
 	if kind != "file" && kind != "dir" {
 		return fileSyncStatusSnapshot(), fmt.Errorf("不支持的条目类型：%s", kind)
 	}
-	if !accountLoggedIn() {
+	if !fileSyncActive() {
 		return fileSyncStatusSnapshot(), errors.New(T("请先登录账号"))
 	}
 	if shotMode {
@@ -98,21 +98,16 @@ func fileSyncAddPath(kind, path string) (FileSyncStatusInfo, error) {
 		Files:      map[string]fileSyncLocalFile{},
 	}
 
-	if token := accountToken(); token != "" {
+	if remote, rerr := currentFileSyncRemote(); rerr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		client := newAccountClient("")
 		body := fileSyncEntryBody{ID: entry.ID, Name: entry.Name, Kind: entry.Kind, SourcePath: entry.SourcePath}
-		created, err := client.FilesCreateEntry(ctx, token, body)
+		created, err := remote.CreateEntry(ctx, body)
 		if err != nil {
-			if accountErrorCode(err) == accErrUnauthorized {
-				accountInvalidateSession()
-				return fileSyncStatusSnapshot(), errors.New(accountErrorText(err))
-			}
 			// 显示名与账号下其它设备已有条目冲突：换后缀重试一次
 			entry.Name = fileSyncUniqueEntryName(name + " 2")
 			body.Name = entry.Name
-			created, err = client.FilesCreateEntry(ctx, token, body)
+			created, err = remote.CreateEntry(ctx, body)
 			if err != nil {
 				return fileSyncStatusSnapshot(), errors.New(accountErrorText(err))
 			}
@@ -154,7 +149,7 @@ type FileSyncRelocateResult struct {
 //   - 若本机正是该条目的创建者，同时把新路径登记到账号（日后清单丢失能回到新位置），
 //     否则只改本机（创建者的路径不该被我们覆盖）。
 func (a *App) FilesSetLocalPath(id string) (FileSyncRelocateResult, error) {
-	if !accountLoggedIn() {
+	if !fileSyncActive() {
 		return FileSyncRelocateResult{Status: fileSyncStatusSnapshot()}, errors.New(T("请先登录账号"))
 	}
 	fileSyncMu.Lock()
@@ -257,7 +252,7 @@ func fileSyncRelocateEntry(id, newRoot string) (FileSyncStatusInfo, error) {
 	e := &fileSyncCur.Entries[idx]
 	oldRoot := fileSyncEntryRoot(*e)
 	kind, name := e.Kind, e.Name
-	dev := accountDeviceID()
+	dev := fileSyncDeviceID()
 	isOrigin := dev != "" && e.OriginDevice == dev
 	fileSyncMu.Unlock()
 
@@ -296,9 +291,9 @@ func fileSyncRelocateEntry(id, newRoot string) (FileSyncStatusInfo, error) {
 	fileSyncMu.Unlock()
 
 	if isOrigin {
-		if token := accountToken(); token != "" {
+		if remote, rerr := currentFileSyncRemote(); rerr == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			_, perr := newAccountClient("").FilesSetSourcePath(ctx, token, id, newRoot)
+			_, perr := remote.SetSourcePath(ctx, id, newRoot)
 			cancel()
 			if perr != nil {
 				log.Printf("[files] 登记新同步位置到账号失败（本机已生效）: %v", perr)
@@ -557,8 +552,8 @@ func fileSyncCheckOverlap(path, excludeID string) error {
 //
 // 与 FilesRemoveEntry 的分工：本函数只处理条目内容（条目本身保留）。
 func (a *App) FilesRemovePath(entryID, relPath string) (FileSyncStatusInfo, error) {
-	token := accountToken()
-	if token == "" {
+	remote, rerr := currentFileSyncRemote()
+	if rerr != nil {
 		return fileSyncStatusSnapshot(), errors.New(T("请先登录账号"))
 	}
 	relPath = strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
@@ -583,10 +578,9 @@ func (a *App) FilesRemovePath(entryID, relPath string) (FileSyncStatusInfo, erro
 		return fileSyncStatusSnapshot(), errors.New(T("文件不存在（可能已被移动或删除）"))
 	}
 
-	client := newAccountClient("")
 	for _, rel := range targets {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, err := client.FilesDeleteObject(ctx, token, entryID, rel)
+		_, err := remote.DeleteObject(ctx, entryID, rel)
 		cancel()
 		if err != nil && accountErrorCode(err) != accErrNotFound {
 			return fileSyncStatusSnapshot(), errors.New(accountErrorText(err))
@@ -675,13 +669,13 @@ func fileSyncPathsUnderLocked(e fileSyncEntry, relPath string) []string {
 
 // fileSyncRefreshQuota 主动刷新容量：删除条目/文件后云端已释放空间，界面要立刻反映（用户要求）。
 func fileSyncRefreshQuota() {
-	token := accountToken()
-	if token == "" {
+	remote, rerr := currentFileSyncRemote()
+	if rerr != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	q, err := newAccountClient("").FilesQuota(ctx, token)
+	q, err := remote.Quota(ctx)
 	if err != nil {
 		return
 	}
@@ -713,9 +707,9 @@ func (a *App) FilesRemoveEntry(id string) (FileSyncStatusInfo, error) {
 	_ = saveFileSyncStateLocked(fileSyncCur)
 	fileSyncMu.Unlock()
 
-	if token := accountToken(); token != "" {
+	if remote, rerr := currentFileSyncRemote(); rerr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := newAccountClient("").FilesDeleteEntry(ctx, token, id)
+		err := remote.DeleteEntry(ctx, id)
 		cancel()
 		if err != nil && accountErrorCode(err) != accErrNotFound {
 			return fileSyncStatusSnapshot(), errors.New(accountErrorText(err))
@@ -810,12 +804,16 @@ func (a *App) FilesApplyPending() (FileSyncStatusInfo, error) {
 		return fileSyncStatusSnapshot(), errors.New(T("正在应用同步改动，请稍候再试"))
 	}
 	defer endFileApply()
-	if accountToken() == "" {
+	if !fileSyncActive() {
+		return fileSyncStatusSnapshot(), errors.New(T("请先登录账号"))
+	}
+	remote, rerr := currentFileSyncRemote()
+	if rerr != nil {
 		return fileSyncStatusSnapshot(), errors.New(T("请先登录账号"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), fileSyncApplyTimeout)
 	defer cancel()
-	res, err := fileSyncApplyAll(ctx, newAccountClient(""))
+	res, err := fileSyncApplyAll(ctx, remote)
 
 	fileSyncMu.Lock()
 	if err != nil {
@@ -839,12 +837,16 @@ func (a *App) FilesApplyPending() (FileSyncStatusInfo, error) {
 
 // FilesSyncNow 立即同步一次（扫描 + 上传本机改动 + 传播删除 + 对账）。
 func (a *App) FilesSyncNow() (FileSyncStatusInfo, error) {
-	if !accountLoggedIn() {
+	if !fileSyncActive() {
+		return fileSyncStatusSnapshot(), errors.New(T("请先登录账号"))
+	}
+	remote, rerr := currentFileSyncRemote()
+	if rerr != nil {
 		return fileSyncStatusSnapshot(), errors.New(T("请先登录账号"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), fileSyncCheckTimeout)
 	defer cancel()
-	res, err := fileSyncCheck(ctx, newAccountClient(""))
+	res, err := fileSyncCheck(ctx, remote)
 	emitFilesChanged()
 	if err != nil {
 		// 手动同步失败也要留日志（此前只在界面提示，排障时无迹可循——2026-10-06 现场）

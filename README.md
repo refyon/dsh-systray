@@ -57,7 +57,7 @@
 
 可靠：启动自检 node / pnpm / harness 并自动补装；启动失败回退上次正常状态并重启；插件与 harness 不兼容时在关于页标注「已被跳过」与原因；「重启服务」约 4–5 秒，服务进程退出后 5 分钟内自动拉起（最多 3 次）；dsh-systray / Harness / 插件按模块独立检查更新，失败自动回滚；私有仓库插件走 GitHub 设备流授权；日志页跟踪 `dsh-systray.log`（含轮转归档）。
 
-可迁移：账号同步（邮箱验证码登录）同步开机自启动、选用版本与在线插件，本机配置与本地插件不上传；文件 / 文件夹同步把自选条目随账号带走（每账号 10 MB），列表为浏览器式导航；导出 / 导入把会话、插件、自选目录打包为 zip，导入时罗列可恢复项、冲突询问并备份；配置在 `config.json`，数据在 `~/.dsh`。
+可迁移：数据同步支持 OneDrive 与 Cloudflare 邮箱，把设置项和自选文件放进 `.dsh-systray`；旧邮箱账号同步仍保留（10 MB/账号）。导出 / 导入把会话、插件、自选目录打包为 zip，导入时罗列可恢复项、冲突询问并备份；配置在 `config.json`，数据在 `~/.dsh`。
 
 官方桌面端：检测到桌面端后托盘「打开 Web UI」变为「打开 Desktop UI」；默认启动方式可选 `auto` / `web` / `desktop`，版本、更新与重置随其切换（Desktop UI 用官方更新源）；仅影响托盘服务的条目在该模式下置灰或隐藏。
 
@@ -106,8 +106,8 @@
 
 | 平台 | 构建命令（在 `src/` 下执行） |
 | --- | --- |
-| Windows | `wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.4.1"` |
-| macOS | `wails build -s -clean -platform darwin/universal -ldflags "-X main.appVersion=v1.4.1"` |
+| Windows | `wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.5.0"` |
+| macOS | `wails build -s -clean -platform darwin/universal -ldflags "-X main.appVersion=v1.5.0"` |
 
 产物：`src/build/bin/dsh-systray.exe` / `dsh-systray.app`。版本号由 CI 按 tag 注入，省略时为 `dev`（跳过更新检查）；Windows 可加 `-webview2 download` 为未预装 WebView2 的机器兜底。开发模式：`cd src && wails dev`。
 
@@ -141,7 +141,7 @@ node scripts/check-frontend-lang.mjs       # 真实浏览器：7 个页面 × �
 <details>
 <summary>会上传我的数据吗</summary>
 
-不开启账号同步时，应用不出网上传任何内容，服务仅监听本机。开启账号同步后，上传范围只有：开机自启动开关、选用的 Harness 版本（含预发布通道）、在线插件清单；本机目录、端口等环境配置与本地来源插件不同步。文件目录同步是显式的单独功能（每账号 10 MB），只同步你手动选中的文件与文件夹。
+不开启同步时，应用不出网上传任何内容，服务仅监听本机。开启数据同步后，只把设置项和显式选中的文件上传到你所选后端（OneDrive 应用目录 / Cloudflare），凭据仅存本机 0600 文件；旧邮箱账号同步仍只上传开机自启动、Harness 版本与在线插件清单。
 </details>
 
 <details>
@@ -173,7 +173,8 @@ node scripts/check-frontend-lang.mjs       # 真实浏览器：7 个页面 × �
 - 构建未签名：macOS 版未经公证、Windows 版未签名，首次运行需手动放行。
 - 应用未做沙箱：会把数据写入 `~/.dsh` 与自身配置目录，开启自启动时会写注册表（Windows）或启动项（macOS）。
 - 运行时会按需下载并在本机部署 Node.js、pnpm 与 DeepSeek Harness，三者遵循各自上游许可。
-- 数据同步的文件容量上限为每账号 10 MB，仅同步你显式选中的条目。
+- 文件同步容量：Cloudflare 账号为 10 MB；OneDrive 受网盘自身配额与单文件上限约束。
+- 从 1.4.1 升级会保留 Cloudflare 登录态与本机文件清单并迁移到同步 v2；迁移完成后旧版云端文件数据会清理，旧客户端将无法继续读取。
 - 非官方工具，与 DeepSeek 官方无关；上游 API 与目录结构变动可能影响功能。
 
 ## 贡献

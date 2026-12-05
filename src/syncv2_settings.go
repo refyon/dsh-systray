@@ -1,0 +1,301 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"dsh-systray/internal/cloudsync"
+	"dsh-systray/internal/syncv2"
+)
+
+type SyncV2SettingsStatus struct {
+	Pending    int    `json:"pending"`
+	Starting   bool   `json:"starting"`
+	Syncing    bool   `json:"syncing"`
+	Applying   bool   `json:"applying"`
+	LastSyncAt int64  `json:"lastSyncAt"`
+	Error      string `json:"error"`
+}
+
+type syncV2SettingsData struct {
+	Version     int                        `json:"version"`
+	AccountID   string                     `json:"accountId,omitempty"`
+	Backend     string                     `json:"backend,omitempty"`
+	Initialized bool                       `json:"initialized"`
+	Baseline    map[string]json.RawMessage `json:"baseline,omitempty"`
+	Seen        map[string]string          `json:"seen,omitempty"`
+	Pending     map[string]json.RawMessage `json:"pending,omitempty"`
+	LastSyncAt  int64                      `json:"lastSyncAt,omitempty"`
+}
+
+var (
+	syncV2SettingsMu       sync.Mutex
+	syncV2SettingsCur      syncV2SettingsData
+	syncV2SettingsLoaded   bool
+	syncV2SettingsSyncing  bool
+	syncV2SettingsApplying bool
+	syncV2SettingsErr      string
+)
+
+func syncV2SettingsPath() string {
+	p := configFilePath()
+	if p == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(p), "syncv2-settings.json")
+}
+
+func loadSyncV2SettingsLocked() {
+	if syncV2SettingsLoaded {
+		return
+	}
+	syncV2SettingsLoaded = true
+	syncV2SettingsCur = syncV2SettingsData{
+		Version:  1,
+		Baseline: map[string]json.RawMessage{},
+		Seen:     map[string]string{},
+		Pending:  map[string]json.RawMessage{},
+	}
+	p := syncV2SettingsPath()
+	if p == "" {
+		return
+	}
+	data, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		syncV2SettingsErr = err.Error()
+		return
+	}
+	var st syncV2SettingsData
+	if err := json.Unmarshal(data, &st); err != nil {
+		syncV2SettingsErr = err.Error()
+		return
+	}
+	if st.Baseline == nil {
+		st.Baseline = map[string]json.RawMessage{}
+	}
+	if st.Seen == nil {
+		st.Seen = map[string]string{}
+	}
+	if st.Pending == nil {
+		st.Pending = map[string]json.RawMessage{}
+	}
+	syncV2SettingsCur = st
+}
+
+func saveSyncV2SettingsLocked() error {
+	p := syncV2SettingsPath()
+	if p == "" {
+		return errors.New("cannot resolve syncv2 settings path")
+	}
+	data, err := json.MarshalIndent(syncV2SettingsCur, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(p, data, 0o600)
+}
+
+func syncV2SettingsOnAccountSwitch(userID, backend string) {
+	if userID == "" {
+		return
+	}
+	syncV2SettingsMu.Lock()
+	defer syncV2SettingsMu.Unlock()
+	loadSyncV2SettingsLocked()
+	if syncV2SettingsCur.AccountID == userID && syncV2SettingsCur.Backend == backend {
+		return
+	}
+	syncV2SettingsCur.AccountID = userID
+	syncV2SettingsCur.Backend = backend
+	syncV2SettingsCur.Initialized = false
+	syncV2SettingsCur.Baseline = map[string]json.RawMessage{}
+	syncV2SettingsCur.Seen = map[string]string{}
+	syncV2SettingsCur.Pending = map[string]json.RawMessage{}
+	syncV2SettingsCur.LastSyncAt = 0
+	if err := saveSyncV2SettingsLocked(); err != nil {
+		syncV2SettingsErr = err.Error()
+	}
+}
+
+func (a *App) SyncV2SettingsStatus() SyncV2SettingsStatus {
+	syncV2SettingsMu.Lock()
+	defer syncV2SettingsMu.Unlock()
+	loadSyncV2SettingsLocked()
+	return SyncV2SettingsStatus{
+		Pending:    len(syncV2SettingsCur.Pending),
+		Starting:   syncV2StartupPending.Load(),
+		Syncing:    syncV2SettingsSyncing,
+		Applying:   syncV2SettingsApplying,
+		LastSyncAt: syncV2SettingsCur.LastSyncAt,
+		Error:      syncV2SettingsErr,
+	}
+}
+
+// SyncV2SettingsSyncNow 上传本地改动、拉取远端改动到待应用集合；不自动应用。
+func (a *App) SyncV2SettingsSyncNow() (SyncV2SettingsStatus, error) {
+	syncV2Mu.Lock()
+	mgr, err := a.syncV2ManagerLocked()
+	syncV2Mu.Unlock()
+	if err != nil {
+		return a.SyncV2SettingsStatus(), err
+	}
+	settings, err := mgr.Settings(context.Background())
+	if err != nil {
+		return a.SyncV2SettingsStatus(), err
+	}
+
+	syncV2SettingsMu.Lock()
+	defer syncV2SettingsMu.Unlock()
+	loadSyncV2SettingsLocked()
+	if syncV2SettingsSyncing || syncV2SettingsApplying {
+		return a.syncV2SettingsStatusLocked(), nil
+	}
+	syncV2SettingsSyncing = true
+	defer func() { syncV2SettingsSyncing = false }()
+	return a.syncV2SettingsSyncLocked(settings)
+}
+
+func (a *App) syncV2SettingsSyncLocked(settings *cloudsync.SettingsStore) (SyncV2SettingsStatus, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	local := collectSyncV2LocalValues()
+	records, err := settings.ReadMerged(ctx)
+	if err != nil {
+		syncV2SettingsErr = err.Error()
+		return a.syncV2SettingsStatusLocked(), err
+	}
+	remote := make(map[string]cloudsync.SettingRecord, len(records))
+	for _, rec := range records {
+		remote[rec.Key] = rec
+	}
+	plan := syncv2.PlanSettings(local, syncV2SettingsCur.Baseline, remote, syncV2SettingsCur.Seen, syncV2SettingsCur.Initialized)
+	for _, up := range plan.Uploads {
+		if _, err := settings.Put(ctx, up.Key, up.Value); err != nil {
+			syncV2SettingsErr = err.Error()
+			return a.syncV2SettingsStatusLocked(), err
+		}
+		delete(syncV2SettingsCur.Pending, up.Key)
+	}
+	for _, p := range plan.Pending {
+		syncV2SettingsCur.Pending[p.Key] = p.Value
+	}
+	syncV2SettingsCur.Seen = plan.Seen
+	syncV2SettingsCur.Baseline = local
+	syncV2SettingsCur.Initialized = true
+	syncV2SettingsCur.LastSyncAt = time.Now().Unix()
+	if err := saveSyncV2SettingsLocked(); err != nil {
+		syncV2SettingsErr = err.Error()
+		return a.syncV2SettingsStatusLocked(), err
+	}
+	syncV2SettingsErr = ""
+	return a.syncV2SettingsStatusLocked(), nil
+}
+
+// SyncV2SettingsApply 应用待生效设置（可能触发 Harness 换版/插件安装，耗时较长）。
+func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
+	syncV2SettingsMu.Lock()
+	defer syncV2SettingsMu.Unlock()
+	loadSyncV2SettingsLocked()
+	if syncV2SettingsApplying || syncV2SettingsSyncing {
+		return a.syncV2SettingsStatusLocked(), nil
+	}
+	if len(syncV2SettingsCur.Pending) == 0 {
+		return a.syncV2SettingsStatusLocked(), nil
+	}
+	syncV2SettingsApplying = true
+	defer func() { syncV2SettingsApplying = false }()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	defer cancel()
+
+	keys := make([]string, 0, len(syncV2SettingsCur.Pending))
+	for key := range syncV2SettingsCur.Pending {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		oi, oj := accountApplyOrder(keys[i]), accountApplyOrder(keys[j])
+		if oi != oj {
+			return oi < oj
+		}
+		return keys[i] < keys[j]
+	})
+	var failed []string
+	for _, key := range keys {
+		value := syncV2SettingsCur.Pending[key]
+		if err := applyKeyTargetWithRetry(ctx, key, value, func(string, float64) {}, 0); err != nil {
+			failed = append(failed, accountApplyLabel(key)+"："+err.Error())
+			continue
+		}
+		delete(syncV2SettingsCur.Pending, key)
+		syncV2SettingsCur.Baseline[key] = value
+	}
+	if err := saveSyncV2SettingsLocked(); err != nil {
+		syncV2SettingsErr = err.Error()
+		return a.syncV2SettingsStatusLocked(), err
+	}
+	if len(failed) > 0 {
+		syncV2SettingsErr = "应用失败：" + failed[0]
+		return a.syncV2SettingsStatusLocked(), errors.New(syncV2SettingsErr)
+	}
+	syncV2SettingsErr = ""
+	return a.syncV2SettingsStatusLocked(), nil
+}
+
+func (a *App) syncV2SettingsStatusLocked() SyncV2SettingsStatus {
+	return SyncV2SettingsStatus{
+		Pending:    len(syncV2SettingsCur.Pending),
+		Starting:   syncV2StartupPending.Load(),
+		Syncing:    syncV2SettingsSyncing,
+		Applying:   syncV2SettingsApplying,
+		LastSyncAt: syncV2SettingsCur.LastSyncAt,
+		Error:      syncV2SettingsErr,
+	}
+}
+
+func collectSyncV2LocalValues() map[string]json.RawMessage {
+	out := map[string]json.RawMessage{}
+	for _, op := range collectBaselineOps() {
+		if accountSyncKeySupported(op.Key) {
+			out[op.Key] = op.Value
+		}
+	}
+	return out
+}
+
+func syncV2SettingsBackgroundOnce() {
+	syncV2Mu.Lock()
+	mgr := syncV2Mgr
+	syncV2Mu.Unlock()
+	if mgr == nil || !mgr.Status().LoggedIn {
+		return
+	}
+	if _, err := (&App{}).SyncV2SettingsSyncNow(); err != nil {
+		log.Printf("[syncv2] 设置同步失败: %v", err)
+	}
+}
+
+func startSyncV2SettingsBackground(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(20 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				syncV2SettingsBackgroundOnce()
+			}
+		}
+	}()
+}

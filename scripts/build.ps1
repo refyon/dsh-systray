@@ -1,4 +1,4 @@
-﻿# 构建 dsh-systray.exe（Wails 规范构建：自动嵌入 src/build/windows/icon.ico 图标资源 + production 标签）
+# 构建 dsh-systray.exe（Wails 规范构建：自动嵌入 src/build/windows/icon.ico 图标资源 + production 标签）
 # 注意：必须用 wails build（不能 go build）——纯 go build 会命中 Wails 错误桩并丢失 exe/窗口图标。
 # Go 模块、wails.json、build/、frontend/ 都在 src\（Wails 项目根，见仓库整理），
 # 因此 wails 命令一律在 src\ 下执行；编译产物留在 src\build\bin\，仓库根不再放编译产物。
@@ -9,7 +9,7 @@
 # 用法：.\scripts\build.ps1 [-Version v0.3.0]（默认 dev，此时跳过自动更新检查）
 #
 # 产物完整性标签（编译后自动执行，见文件末尾）：
-#   仓库位于 agent 工作区（D:\agent-env）内时，工作区整棵树带有 DSH 沙箱写入授权留下的
+#   仓库位于 agent 工作区内时，工作区整棵树带有 DSH 沙箱写入授权留下的
 #   「Mandatory Label\Low Mandatory Level」强制标签；Windows 会用镜像文件的标签给进程
 #   完整性封顶，产物因此只能以 Low 完整性启动——而资源管理器任务栏（本机为提权 High）
 #   按 UIPI 拒绝低完整性进程的 Shell_NotifyIcon 注册，表现为「Access is denied」闪退。

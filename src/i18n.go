@@ -228,6 +228,7 @@ var i18nEnMap = map[string]string{
 	"验证码邮件发送失败，请稍后重试": "Failed to send the code email — please retry",
 	"登录已失效，请重新登录":     "Your sign-in expired — please sign in again",
 	"网络连接失败，请检查网络后重试": "Network error — check your connection and retry",
+	"当前网络无法连接 Cloudflare，可能受网络限制。请切换到 OneDrive 后端后重试。": "Unable to reach Cloudflare on this network — it may be restricted. Switch to the OneDrive backend and try again.",
 	"操作失败，请稍后重试":      "Something went wrong — please retry",
 	"已发送登录验证码":        "Verification code sent",
 	"登录成功":            "Signed in",

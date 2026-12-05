@@ -205,28 +205,140 @@ func fileSyncOnAccountLogin(userID string) {
 	// 登录后不沿用上一次会话的失败文案：等本轮同步真的失败再显示（否则会把历史错误当成当前问题）
 	fileSyncCur.LastError = ""
 	if fileSyncCur.UserID == userID {
+		if fileSyncCur.Backend == "" {
+			fileSyncCur.Backend = "cloudflare-legacy"
+		}
 		_ = saveFileSyncStateLocked(fileSyncCur)
 		return
 	}
 	if fileSyncCur.UserID == "" {
 		// 旧版本写的清单没有归属记录：**认领**给当前账号（否则每次重新登录都会清空 → 全量重下）
 		fileSyncCur.UserID = userID
+		fileSyncCur.Backend = "cloudflare-legacy"
 		_ = saveFileSyncStateLocked(fileSyncCur)
 		return
 	}
 	had := len(fileSyncCur.Entries)
-	fileSyncCur = fileSyncState{UserID: userID}
+	fileSyncCur = fileSyncState{UserID: userID, Backend: "cloudflare-legacy"}
 	_ = saveFileSyncStateLocked(fileSyncCur)
 	if had > 0 {
 		log.Printf("[files] 账号已切换：文件同步清单已清空（原 %d 个条目需在新账号下重新添加）", had)
 	}
 }
 
+// fileSyncOnV2AccountLogin 网盘后端登录：同账号/同后端保留清单；
+// 换账号或换后端时保留条目，但清掉已同步摘要/待应用动作，强制把当前文件同步到新后端。
+func fileSyncForceReupload() {
+	fileSyncMu.Lock()
+	defer fileSyncMu.Unlock()
+	for i := range fileSyncCur.Entries {
+		for rel, m := range fileSyncCur.Entries[i].Files {
+			m.SyncedSha = ""
+			m.SyncedSize = 0
+			m.Rev = 0
+			m.Error = ""
+			m.Blocked = false
+			fileSyncCur.Entries[i].Files[rel] = m
+		}
+	}
+	fileSyncCur.PendingApply = nil
+	fileSyncCur.RemovedEntries = nil
+	fileSyncCur.QuotaUsed, fileSyncCur.QuotaLimit, fileSyncCur.QuotaTier = 0, 0, ""
+	fileSyncCur.LastSyncedAt = 0
+	fileSyncCur.RemoteAppliedAt, fileSyncCur.RemoteAppliedCount = 0, 0
+	_ = saveFileSyncStateLocked(fileSyncCur)
+}
+
+func (s *fileSyncState) rememberBackendFilesLocked() {
+	if s.Backend == "" {
+		return
+	}
+	m := map[string]fileSyncBackendFile{}
+	for i := range s.Entries {
+		for rel, f := range s.Entries[i].Files {
+			if f.SyncedSha == "" {
+				continue
+			}
+			m[fileSyncTaskKey(s.Entries[i].ID, rel)] = fileSyncBackendFile{
+				SyncedSha: f.SyncedSha, SyncedSize: f.SyncedSize, Rev: f.Rev,
+			}
+		}
+	}
+	if s.BackendFiles == nil {
+		s.BackendFiles = map[string]map[string]fileSyncBackendFile{}
+	}
+	if len(m) == 0 {
+		delete(s.BackendFiles, s.Backend)
+		return
+	}
+	s.BackendFiles[s.Backend] = m
+}
+
+func (s *fileSyncState) restoreBackendFilesLocked(backend string) {
+	m := s.BackendFiles[backend]
+	for i := range s.Entries {
+		for rel, f := range s.Entries[i].Files {
+			meta, ok := m[fileSyncTaskKey(s.Entries[i].ID, rel)]
+			if !ok || f.Sha256 == "" || meta.SyncedSha != f.Sha256 {
+				continue
+			}
+			f.SyncedSha, f.SyncedSize, f.Rev = meta.SyncedSha, meta.SyncedSize, meta.Rev
+			f.Error, f.Blocked = "", false
+			s.Entries[i].Files[rel] = f
+		}
+	}
+}
+
+func fileSyncOnV2AccountLogin(userID, backend string) {
+	if userID == "" {
+		return
+	}
+	fileSyncMu.Lock()
+	defer fileSyncMu.Unlock()
+	fileSyncCur.LastError = ""
+	if fileSyncCur.UserID == userID && fileSyncCur.Backend == backend {
+		fileSyncCur.rememberBackendFilesLocked()
+		_ = saveFileSyncStateLocked(fileSyncCur)
+		return
+	}
+	if fileSyncCur.UserID == "" {
+		fileSyncCur.UserID = userID
+		fileSyncCur.Backend = backend
+		fileSyncCur.restoreBackendFilesLocked(backend)
+		_ = saveFileSyncStateLocked(fileSyncCur)
+		return
+	}
+	if fileSyncCur.UserID != userID && fileSyncCur.Backend == backend {
+		// 同一后端换账号：旧账号的同步摘要不能复用。
+		fileSyncCur.BackendFiles = nil
+	}
+	fileSyncCur.rememberBackendFilesLocked()
+	for i := range fileSyncCur.Entries {
+		for rel, m := range fileSyncCur.Entries[i].Files {
+			m.SyncedSha = ""
+			m.SyncedSize = 0
+			m.Rev = 0
+			m.Error = ""
+			m.Blocked = false
+			fileSyncCur.Entries[i].Files[rel] = m
+		}
+	}
+	fileSyncCur.UserID = userID
+	fileSyncCur.Backend = backend
+	fileSyncCur.restoreBackendFilesLocked(backend)
+	fileSyncCur.PendingApply = nil
+	fileSyncCur.QuotaUsed, fileSyncCur.QuotaLimit, fileSyncCur.QuotaTier = 0, 0, ""
+	fileSyncCur.RemoteAppliedAt, fileSyncCur.RemoteAppliedCount = 0, 0
+	fileSyncCur.RemovedEntries = nil
+	_ = saveFileSyncStateLocked(fileSyncCur)
+	log.Printf("[files] 网盘后端已切换：保留 %d 个条目，优先复用目标后端已同步摘要", len(fileSyncCur.Entries))
+}
+
 // fileSyncReattachOwnEntriesLocked 自愈：对账响应里若某条目由**本机**创建、且带着原路径，
 // 而本机这条却是接收端（老数据、或清单曾丢失后被当成接收端重建），就自动回源路径并重扫。
 // 调用方须持有 fileSyncMu。返回回源条数。
 func fileSyncReattachOwnEntriesLocked(remote []fileSyncRemoteEntry) int {
-	dev := accountDeviceID()
+	dev := fileSyncDeviceID()
 	if dev == "" {
 		return 0
 	}
@@ -608,7 +720,7 @@ func fileSyncSortedEntryIndexesLocked() []int {
 // quotaStop 为「容量不足」中止标志：服务端一旦判定容量不足（某次上传返回 quota_exceeded），
 // 调用方置 1，**尚未开始**的上传随即按「已取消」收场（不改状态，保持待同步），不再继续搬运
 // ——用户要求（2026-10-07）：容量不足就直接中止后续同步。
-func fileSyncRunUploads(ctx context.Context, client *accountClient, token string, tasks []fileSyncUploadTask, quotaStop *int32) <-chan fileSyncUploadOutcome {
+func fileSyncRunUploads(ctx context.Context, remote fileSyncRemote, tasks []fileSyncUploadTask, quotaStop *int32) <-chan fileSyncUploadOutcome {
 	out := make(chan fileSyncUploadOutcome, len(tasks))
 	sem := make(chan struct{}, fileSyncUploadConcurrency)
 	var wg sync.WaitGroup
@@ -639,7 +751,7 @@ func fileSyncRunUploads(ctx context.Context, client *accountClient, token string
 				return
 			}
 			start := time.Now()
-			resp, err := client.FilesUpload(ctx, token, t.entryID, t.rel, data, t.sha, t.mtime)
+			resp, err := remote.Upload(ctx, t.entryID, t.rel, data, t.sha, t.mtime)
 			item.elapsed = time.Since(start)
 			item.err = err
 			item.rev, item.used, item.limit, item.tier = resp.Rev, resp.Used, resp.Limit, resp.Tier
@@ -788,7 +900,7 @@ func fileSyncFilterActionsLocked(actions []fileSyncAction, remoteIDs map[string]
 			//   - 没有移除记录 → 只是本机清单丢了（重登/重装/状态文件损坏）：必须当作新条目建回来
 			//     （来源路径由 fileSyncApplyEntryAction 自动认回），**绝不能顺手删云端条目**
 			//     ——2026-10-06 现场：清单被清空后，这台机器把账号上两个条目连同服务端数据一起删了。
-			if a.OriginDevice != "" && a.OriginDevice == accountDeviceID() {
+			if a.OriginDevice != "" && a.OriginDevice == fileSyncDeviceID() {
 				if fileSyncCur.removedEntryAt(a.EntryID) > 0 {
 					orphans = append(orphans, a.EntryID)
 					skipped++
@@ -813,28 +925,29 @@ func fileSyncFilterActionsLocked(actions []fileSyncAction, remoteIDs map[string]
 }
 
 // fileSyncCheck 一次完整同步：扫描 → 上传本机变更 → 传播本机删除 → 对账取待应用动作。
-func fileSyncCheck(ctx context.Context, client *accountClient) (fileSyncResult, error) {
+func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, error) {
 	var res fileSyncResult
 	if !beginFileSync() {
 		return res, errors.New(T("正在同步，请稍候再试"))
 	}
 	defer endFileSync()
-
-	token := accountToken()
-	if token == "" {
-		return res, &accountError{Code: accErrUnauthorized, Message: "未登录"}
-	}
+	startupEpoch := syncV2StartupEpoch.Load()
+	defer func() {
+		if syncV2StartupEpoch.Load() == startupEpoch {
+			syncV2StartupPending.Store(false)
+		}
+	}()
 
 	fileSyncMu.Lock()
 
 	fileSyncScanAllLocked()
 
-	q, err := client.FilesQuota(ctx, token)
+	q, err := remote.Quota(ctx)
 	if err != nil {
 		fileSyncCur.LastError = accountErrorText(err)
 		_ = saveFileSyncStateLocked(fileSyncCur)
 		if accountErrorCode(err) == accErrUnauthorized {
-			accountInvalidateSession()
+			fileSyncInvalidateAuth()
 		}
 		fileSyncMu.Unlock()
 		return res, err
@@ -858,7 +971,7 @@ func fileSyncCheck(ctx context.Context, client *accountClient) (fileSyncResult, 
 	if len(tasks) > 0 {
 		// 容量不足即中止：服务端第一次回 quota_exceeded 后，剩余未开始的上传直接收场
 		var quotaStop int32
-		for o := range fileSyncRunUploads(ctx, client, token, tasks, &quotaStop) {
+		for o := range fileSyncRunUploads(ctx, remote, tasks, &quotaStop) {
 			fileSyncMu.Lock()
 			fileSyncApplyUploadOutcomeLocked(&res, &q, o)
 			if o.blocked {
@@ -875,12 +988,12 @@ func fileSyncCheck(ctx context.Context, client *accountClient) (fileSyncResult, 
 	fileSyncProg.Active = false
 	fileSyncProg.InFlight = map[string]bool{}
 
-	resp, err := client.FilesSync(ctx, token, fileSyncBuildRequestLocked())
+	resp, err := remote.Sync(ctx, fileSyncBuildRequestLocked())
 	if err != nil {
 		fileSyncCur.LastError = accountErrorText(err)
 		_ = saveFileSyncStateLocked(fileSyncCur)
 		if accountErrorCode(err) == accErrUnauthorized {
-			accountInvalidateSession()
+			fileSyncInvalidateAuth()
 		}
 		fileSyncMu.Unlock()
 		return res, err
@@ -904,7 +1017,7 @@ func fileSyncCheck(ctx context.Context, client *accountClient) (fileSyncResult, 
 	// 没有移除记录的条目在上面已按新条目建回本机——清单丢失绝不能导致云端数据被删
 	// （2026-10-06 现场：清单被清空后，这台机器把账号上两个条目连同服务端数据一起删了）。
 	for _, id := range orphans {
-		if derr := client.FilesDeleteEntry(ctx, token, id); derr != nil && accountErrorCode(derr) != accErrNotFound {
+		if derr := remote.DeleteEntry(ctx, id); derr != nil && accountErrorCode(derr) != accErrNotFound {
 			log.Printf("[files] 清理残留条目 %s 失败（下轮重试）: %v", id, derr)
 			continue
 		}
@@ -913,8 +1026,11 @@ func fileSyncCheck(ctx context.Context, client *accountClient) (fileSyncResult, 
 		fileSyncMu.Unlock()
 		logUI("清理残留同步条目", id)
 	}
-	if resp.Quota.Limit > 0 {
-		fileSyncCur.QuotaUsed, fileSyncCur.QuotaLimit, fileSyncCur.QuotaTier = resp.Quota.Used, resp.Quota.Limit, resp.Quota.Tier
+	if q2, qerr := remote.Quota(ctx); qerr == nil {
+		q = q2
+	}
+	if q.Limit > 0 {
+		fileSyncCur.QuotaUsed, fileSyncCur.QuotaLimit, fileSyncCur.QuotaTier = q.Used, q.Limit, q.Tier
 	} else {
 		fileSyncCur.QuotaUsed = q.Used
 	}
@@ -922,13 +1038,15 @@ func fileSyncCheck(ctx context.Context, client *accountClient) (fileSyncResult, 
 	fileSyncCur.LastError = ""
 	fileSyncLastCheck = fileSyncCur.LastSyncedAt
 	res.Pending = len(apply)
+	fileSyncCur.rememberBackendFilesLocked()
 	_ = saveFileSyncStateLocked(fileSyncCur)
 	fileSyncMu.Unlock()
+	go syncV2MaybeCleanupLegacy()
 
 	// 远端改动**直接落地**（用户要求：不再等点「应用改动」）；失败项留在待应用集合，下轮自动重试。
 	// 小字提示保留痕迹：什么时候应用了多少项（见 RemoteAppliedAt/Count）。
 	if len(apply) > 0 && beginFileApplyAuto() {
-		ar, aerr := fileSyncApplyAll(ctx, client)
+		ar, aerr := fileSyncApplyAll(ctx, remote)
 		endFileApply()
 		if aerr != nil {
 			log.Printf("[files] 自动应用远端改动失败: %v", aerr)
@@ -976,12 +1094,8 @@ type fileSyncApplyResult struct {
 //
 // 安全边界：源设备（本机添加的条目）**不删用户的原始文件**——远端删除只让它停止同步；
 // 接收设备（本机只有副本）按同步语义删除副本。失败项保留在待应用集合，可再次点击续做。
-func fileSyncApplyAll(ctx context.Context, client *accountClient) (fileSyncApplyResult, error) {
+func fileSyncApplyAll(ctx context.Context, remote fileSyncRemote) (fileSyncApplyResult, error) {
 	var res fileSyncApplyResult
-	token := accountToken()
-	if token == "" {
-		return res, &accountError{Code: accErrUnauthorized, Message: "未登录"}
-	}
 	fileSyncMu.Lock()
 	pending := append([]fileSyncAction(nil), fileSyncCur.PendingApply...)
 	fileSyncMu.Unlock()
@@ -1015,7 +1129,7 @@ func fileSyncApplyAll(ctx context.Context, client *accountClient) (fileSyncApply
 		var err error
 		switch a.Kind {
 		case "download":
-			err = fileSyncApplyDownload(a, client, ctx, token)
+			err = fileSyncApplyDownload(a, remote, ctx)
 		case "remove_file":
 			err = fileSyncApplyRemoveFile(a)
 		case "remove_entry":
@@ -1065,7 +1179,7 @@ func fileSyncApplyEntryAction(a fileSyncAction) error {
 		// 先校验设备：如果这个条目本来就是**本机**创建的（来源设备 id = 本机），说明本机是源设备
 		// （可能只是本机清单丢了）。此时用服务端记下的原路径自动同步回原位置，
 		// 而不是按接收端把内容下成接收目录里的副本（2026-10-06 现场）。
-		if dev := accountDeviceID(); dev != "" && a.OriginDevice == dev && strings.TrimSpace(a.SourcePath) != "" {
+		if dev := fileSyncDeviceID(); dev != "" && a.OriginDevice == dev && strings.TrimSpace(a.SourcePath) != "" {
 			if root, ok := fileSyncUsableSourcePath(a.SourcePath, entry.Kind); ok {
 				entry.SourcePath = root
 				log.Printf("[files] 条目 %s 由本机创建，自动同步回原路径 %s", entry.Name, root)
@@ -1102,7 +1216,7 @@ func fileSyncApplyEntryAction(a fileSyncAction) error {
 }
 
 // fileSyncApplyDownload 下载一个文件到本机（必要时先保留冲突副本）。
-func fileSyncApplyDownload(a fileSyncAction, client *accountClient, ctx context.Context, token string) error {
+func fileSyncApplyDownload(a fileSyncAction, remote fileSyncRemote, ctx context.Context) error {
 	fileSyncMu.Lock()
 	idx := fileSyncFindEntryLocked(a.EntryID)
 	if idx < 0 {
@@ -1131,7 +1245,7 @@ func fileSyncApplyDownload(a fileSyncAction, client *accountClient, ctx context.
 			return nil
 		}
 	}
-	data, err := client.FilesDownload(ctx, token, a.EntryID, a.RelPath)
+	data, err := remote.Download(ctx, a.EntryID, a.RelPath)
 	if err != nil {
 		return err
 	}
@@ -1347,15 +1461,19 @@ func fileSyncStatusSnapshot() FileSyncStatusInfo {
 
 // fileSyncKick 异步触发一次同步（不阻塞调用方）。
 func fileSyncKick() {
-	if shotMode || !accountLoggedIn() {
+	if shotMode || !fileSyncActive() {
 		return
 	}
 	accountSyncWG.Add(1)
 	go func() {
 		defer accountSyncWG.Done()
+		remote, rerr := currentFileSyncRemote()
+		if rerr != nil {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), fileSyncCheckTimeout)
 		defer cancel()
-		res, err := fileSyncCheck(ctx, newAccountClient(""))
+		res, err := fileSyncCheck(ctx, remote)
 		if err != nil {
 			log.Printf("[files] 后台同步失败: %v", err)
 		} else if res.Uploaded > 0 || res.Pending > 0 || res.Blocked > 0 {
@@ -1390,7 +1508,7 @@ func startFileSyncBackground(ctx context.Context) {
 
 // fileSyncBackgroundCheck 后台一轮：本机扫描 +（有改动或到了远端对账间隔）完整同步一次。
 func fileSyncBackgroundCheck(ctx context.Context) {
-	if ctx == nil || ctx.Err() != nil || !accountLoggedIn() {
+	if ctx == nil || ctx.Err() != nil || !fileSyncActive() {
 		return
 	}
 	fileSyncMu.Lock()
@@ -1402,7 +1520,12 @@ func fileSyncBackgroundCheck(ctx context.Context) {
 		return
 	}
 	cctx, cancel := context.WithTimeout(ctx, fileSyncCheckTimeout)
-	res, err := fileSyncCheck(cctx, newAccountClient(""))
+	remote, rerr := currentFileSyncRemote()
+	if rerr != nil {
+		cancel()
+		return
+	}
+	res, err := fileSyncCheck(cctx, remote)
 	cancel()
 	if err != nil {
 		log.Printf("[files] 后台同步失败: %v", err)

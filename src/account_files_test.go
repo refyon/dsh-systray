@@ -34,6 +34,7 @@ func setupFileSyncTest(t *testing.T) string {
 	fileSyncLastCheck = 0
 	fileSyncMu.Unlock()
 	t.Cleanup(func() {
+		waitAccountSync()
 		setFileSyncStateDir(oldStateDir)
 		setFileSyncReceiveDir(oldRecv)
 		fileSyncMu.Lock()
@@ -426,7 +427,7 @@ func TestFileSyncCheckUploadsAndKeepsLocalDeletion(t *testing.T) {
 	fake := newFakeFilesServer()
 	client, _ := newTestClient(t, fake.handler(t))
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -459,7 +460,7 @@ func TestFileSyncCheckUploadsAndKeepsLocalDeletion(t *testing.T) {
 	if err := os.Remove(filepath.Join(src, "sub", "b.txt")); err != nil {
 		t.Fatal(err)
 	}
-	res, err = fileSyncCheck(context.Background(), client)
+	res, err = fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -496,7 +497,7 @@ func TestFileSyncCheckBlocksWhenOverQuota(t *testing.T) {
 	fake.limit = 4
 	client, _ := newTestClient(t, fake.handler(t))
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -533,7 +534,7 @@ func TestFileSyncCheckAbortsWholeRunWhenQuotaInsufficient(t *testing.T) {
 	fake.limit, fake.used = 10, 8
 	client, _ := newTestClient(t, fake.handler(t))
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -569,7 +570,7 @@ func TestFileSyncCheckKeepsSyncingWhenSingleFileTooLarge(t *testing.T) {
 	fake.limit = 4
 	client, _ := newTestClient(t, fake.handler(t))
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -598,7 +599,7 @@ func TestFileSyncCheckBlocksOnServerQuotaError(t *testing.T) {
 	fake.quotaFailUploads["a.txt"] = true
 	client, _ := newTestClient(t, fake.handler(t))
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -627,7 +628,7 @@ func TestFileSyncRunUploadsStopsWhenQuotaStopSet(t *testing.T) {
 	}
 	var stop int32 = 1 // 已中止
 	canceled := 0
-	for o := range fileSyncRunUploads(context.Background(), client, "tok", []fileSyncUploadTask{mk("a.txt"), mk("b.txt")}, &stop) {
+	for o := range fileSyncRunUploads(context.Background(), testFileRemote(t, client), []fileSyncUploadTask{mk("a.txt"), mk("b.txt")}, &stop) {
 		if o.canceled {
 			canceled++
 		}
@@ -653,7 +654,7 @@ func TestFileSyncRunUploadsUploadsWhenQuotaStopClear(t *testing.T) {
 	p := filepath.Join(src, "a.txt")
 	data, _ := os.ReadFile(p)
 	var stop int32
-	for range fileSyncRunUploads(context.Background(), client, "tok", []fileSyncUploadTask{
+	for range fileSyncRunUploads(context.Background(), testFileRemote(t, client), []fileSyncUploadTask{
 		{entryID: "e1", rel: "a.txt", path: p, sha: fileSyncHashBytes(data), size: int64(len(data))},
 	}, &stop) {
 	}
@@ -681,7 +682,7 @@ func TestFileSyncCheckIsolatesUploadFailure(t *testing.T) {
 	fake.failUploads["bad.txt"] = true
 	client, _ := newTestClient(t, fake.handler(t))
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步整体不应失败: %v", err)
 	}
@@ -700,7 +701,7 @@ func TestFileSyncCheckIsolatesUploadFailure(t *testing.T) {
 	fake.mu.Lock()
 	fake.failUploads["bad.txt"] = false
 	fake.mu.Unlock()
-	res, err = fileSyncCheck(context.Background(), client)
+	res, err = fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil || res.Uploaded != 1 {
 		t.Fatalf("重试应成功: res=%+v err=%v", res, err)
 	}
@@ -717,7 +718,7 @@ func TestFileSyncApplyKeepsFailedAction(t *testing.T) {
 	fsSetEntry(t, fileSyncEntry{ID: "e1", Name: "notes", Kind: "dir", Files: map[string]fileSyncLocalFile{}})
 	fsSetPending(t, fileSyncAction{Kind: "download", EntryID: "e1", RelPath: "missing.txt", Sha256: "aa", Mtime: 1, Rev: 1})
 
-	res, err := fileSyncApplyAll(context.Background(), client)
+	res, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("应用流程不应返回致命错误: %v", err)
 	}
@@ -747,7 +748,7 @@ func TestFileSyncLocalDeleteKeepsServerCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := fileSyncCheck(context.Background(), client); err != nil {
+	if _, err := fileSyncCheck(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
 	if len(fake.deletes) != 0 {
@@ -770,7 +771,7 @@ func TestFileSyncLocalDeleteKeepsServerCopy(t *testing.T) {
 	}
 	sha := fileSyncHashBytes([]byte("x"))
 	fake.actions = []fileSyncAction{{Kind: "download", EntryID: "e1", RelPath: "a.txt", Size: 1, Sha256: sha, Mtime: 1, Rev: 1}}
-	if _, err := fileSyncCheck(context.Background(), client); err != nil {
+	if _, err := fileSyncCheck(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
 	// 远端改动**直接落地**：文件回到本机，不留待应用，并记下「远端更新」痕迹
@@ -807,7 +808,7 @@ func TestFileSyncRemoteAppliedCountCountsFilesOnly(t *testing.T) {
 	fileSyncCur.Entries = nil
 	fileSyncMu.Unlock()
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -901,7 +902,7 @@ func TestFileSyncApplyDownloadAndConflictCopy(t *testing.T) {
 		Size: int64(len(serverData)), Sha256: fileSyncHashBytes(serverData), Mtime: 1700000005, Rev: 2,
 	})
 
-	res, err := fileSyncApplyAll(context.Background(), client)
+	res, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client))
 	if err != nil || res.Failed != 0 {
 		t.Fatalf("应用失败: %+v err=%v", res, err)
 	}
@@ -947,7 +948,7 @@ func TestFileSyncApplyDownloadWithoutLocalChangeOverwrites(t *testing.T) {
 	})
 	fsSetPending(t, fileSyncAction{Kind: "download", EntryID: "e1", RelPath: "a.txt", Sha256: fileSyncHashBytes(serverData), Mtime: 1700000005, Rev: 2})
 
-	if _, err := fileSyncApplyAll(context.Background(), client); err != nil {
+	if _, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("应用失败: %v", err)
 	}
 	if body, _ := os.ReadFile(target); string(body) != "server-version" {
@@ -975,7 +976,7 @@ func TestFileSyncApplyRemoveFileSourceKeepsOriginal(t *testing.T) {
 	})
 	fsSetPending(t, fileSyncAction{Kind: "remove_file", EntryID: "e1", RelPath: "a.txt"})
 
-	if _, err := fileSyncApplyAll(context.Background(), client); err != nil {
+	if _, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("应用失败: %v", err)
 	}
 	if _, err := os.Stat(target); err != nil {
@@ -1023,7 +1024,7 @@ func TestFileSyncApplyRemoveFileReceiverDeletesCopy(t *testing.T) {
 	})
 	fsSetPending(t, fileSyncAction{Kind: "remove_file", EntryID: "e1", RelPath: "a.txt"})
 
-	if _, err := fileSyncApplyAll(context.Background(), client); err != nil {
+	if _, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("应用失败: %v", err)
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
@@ -1045,7 +1046,7 @@ func TestFileSyncApplyEntryRenameAndRemove(t *testing.T) {
 	})
 	fsSetPending(t, fileSyncAction{Kind: "rename_entry", EntryID: "e1", Name: "new"})
 
-	if _, err := fileSyncApplyAll(context.Background(), client); err != nil {
+	if _, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("应用失败: %v", err)
 	}
 	if e := fsEntry(t, 0); e.Name != "new" {
@@ -1057,7 +1058,7 @@ func TestFileSyncApplyEntryRenameAndRemove(t *testing.T) {
 
 	// create_entry + remove_entry
 	fsSetPending(t, fileSyncAction{Kind: "create_entry", EntryID: "e2", Name: "incoming", EntryKind: "dir"})
-	if _, err := fileSyncApplyAll(context.Background(), client); err != nil {
+	if _, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("应用 create_entry 失败: %v", err)
 	}
 	if len(fsEntry(t, 0).ID) == 0 || fsEntry(t, 1).Name != "incoming" {
@@ -1065,7 +1066,7 @@ func TestFileSyncApplyEntryRenameAndRemove(t *testing.T) {
 	}
 	fsWriteFile(t, filepath.Join(recv, "incoming", "b.txt"), "y")
 	fsSetPending(t, fileSyncAction{Kind: "remove_entry", EntryID: "e2", Name: "incoming"})
-	if _, err := fileSyncApplyAll(context.Background(), client); err != nil {
+	if _, err := fileSyncApplyAll(context.Background(), testFileRemote(t, client)); err != nil {
 		t.Fatalf("应用 remove_entry 失败: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(recv, "incoming")); !os.IsNotExist(err) {
@@ -1450,7 +1451,7 @@ func TestFileSyncUploadsAreConcurrentAndCapped(t *testing.T) {
 	rt := &countingRT{}
 	client.fileHTTP = &http.Client{Transport: rt}
 
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -1530,7 +1531,7 @@ func TestFileSyncSingleFileEntryUsesSelectedPath(t *testing.T) {
 
 	fake := newFakeFilesServer()
 	client, _ := newTestClient(t, fake.handler(t))
-	res, err := fileSyncCheck(context.Background(), client)
+	res, err := fileSyncCheck(context.Background(), testFileRemote(t, client))
 	if err != nil {
 		t.Fatalf("同步失败: %v", err)
 	}
@@ -1558,7 +1559,7 @@ func TestFileSyncCancelStopsPendingUploads(t *testing.T) {
 
 	done := make(chan fileSyncResult, 1)
 	go func() {
-		res, _ := fileSyncCheck(context.Background(), client)
+		res, _ := fileSyncCheck(context.Background(), testFileRemote(t, client))
 		done <- res
 	}()
 	time.Sleep(60 * time.Millisecond) // 让前几个文件先传起来
@@ -1635,7 +1636,7 @@ func TestFileSyncOnlyInFlightFilesShowUploading(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		_, _ = fileSyncCheck(context.Background(), client)
+		_, _ = fileSyncCheck(context.Background(), testFileRemote(t, client))
 		close(done)
 	}()
 	time.Sleep(150 * time.Millisecond)
@@ -1756,9 +1757,9 @@ func TestFileSyncOpenCanceledIsSilent(t *testing.T) {
 	}
 }
 
-// TestFileSyncSnapshotClearsWhenLoggedOut 退出登录后文件卡清空内容（容量/列表/进度不外露），
-// 但本机清单保留在磁盘上，重新登录即恢复显示（用户要求）。
-func TestFileSyncSnapshotClearsWhenLoggedOut(t *testing.T) {
+// TestFileSyncSnapshotKeepsEntriesWhenLoggedOut 退出登录后文件卡保留本机清单，
+// 但所有条目/文件显示「未同步」，容量/进度不外露；重新登录后恢复。
+func TestFileSyncSnapshotKeepsEntriesWhenLoggedOut(t *testing.T) {
 	dir := setupFileSyncTest(t)
 	_ = dir
 	fileSyncMu.Lock()
@@ -1772,8 +1773,8 @@ func TestFileSyncSnapshotClearsWhenLoggedOut(t *testing.T) {
 	if snap.LoggedIn {
 		t.Fatalf("未登录时 LoggedIn 应为 false")
 	}
-	if len(snap.Entries) != 0 || snap.QuotaUsed != 0 || snap.QuotaLimit != 0 || snap.PendingCount != 0 {
-		t.Fatalf("未登录时文件卡应清空：%+v", snap)
+	if len(snap.Entries) != 1 || snap.Entries[0].Status != "offline" || snap.QuotaUsed != 0 || snap.QuotaLimit != 0 || snap.PendingCount != 0 {
+		t.Fatalf("未登录时应保留离线清单：%+v", snap)
 	}
 
 	setAccountState(loggedInState())
@@ -2445,4 +2446,14 @@ func TestFileSyncStateRoundTrip(t *testing.T) {
 	if len(got.PendingApply) != 1 || got.PendingApply[0].Sha256 != "bb" {
 		t.Fatalf("往返后待应用动作丢失: %+v", got.PendingApply)
 	}
+}
+
+// testFileRemote 把测试里的 accountClient 包成旧后端适配器。
+func testFileRemote(t *testing.T, client *accountClient) fileSyncRemote {
+	t.Helper()
+	token := accountToken()
+	if token == "" {
+		token = "tok"
+	}
+	return &legacyFileRemote{client: client, token: token}
 }

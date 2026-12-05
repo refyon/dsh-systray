@@ -295,6 +295,83 @@
 
       <!-- 数据同步（账号） -->
       <section id="page-sync" class="page hidden">
+        <!-- 数据同步（同步 v2）：OneDrive / Cloudflare -->
+        <div id="syncv2-card" class="card">
+          <div class="card-row">
+            <div class="row-text">
+              <div class="row-title" data-i18n="syncv2Title">同步账号</div>
+              <div class="row-sub" data-i18n="syncv2Sub">
+                登录存储后端账号，同步数据会存在.dsh-systray目录
+              </div>
+            </div>
+            <div class="row-actions">
+              <span id="syncv2-badge" class="row-sub"></span>
+            </div>
+          </div>
+          <div class="card-row" id="syncv2-provider-row">
+            <div class="row-text">
+              <div class="row-title" data-i18n="syncv2Provider">同步后端</div>
+            </div>
+            <div class="row-actions">
+              <select id="syncv2-provider" class="input-select">
+                <option value="onedrive">OneDrive</option>
+                <option value="cloudflare">Cloudflare</option>
+              </select>
+            </div>
+          </div>
+          <div id="syncv2-onedrive">
+            <div class="card-row">
+              <div class="row-text">
+                <div class="row-sub" data-i18n="syncv2OneDriveHint">点击登录后浏览器会打开 Microsoft 登录页</div>
+              </div>
+              <div class="row-actions">
+                <button id="btn-syncv2-onedrive-login" class="btn btn-primary btn-sm" data-i18n="btnSyncV2OneDriveLogin">登录 OneDrive</button>
+              </div>
+            </div>
+          </div>
+          <div id="syncv2-cloudflare" class="hidden">
+            <div class="card-row">
+              <div class="row-text">
+                <div class="row-title" data-i18n="syncv2EmailTitle">邮箱</div>
+                <div class="row-sub" data-i18n="syncv2EmailSub">使用邮箱验证码登录</div>
+              </div>
+              <input id="syncv2-email" class="input input-wide" type="email" autocomplete="email" spellcheck="false" />
+            </div>
+            <div class="card-row">
+              <div class="row-text">
+                <div class="row-title" data-i18n="syncv2CodeTitle">验证码</div>
+                <div class="row-sub" id="syncv2-code-sub" data-i18n="syncv2CodeSub">填写收到的 6 位验证码</div>
+              </div>
+              <div class="row-actions">
+                <input id="syncv2-code" class="input input-narrow" inputmode="numeric" maxlength="6" autocomplete="one-time-code" />
+                <button id="btn-syncv2-send-code" class="btn btn-outline btn-sm" data-i18n="btnSyncV2SendCode">发送验证码</button>
+              </div>
+            </div>
+            <div class="card-row">
+              <div class="row-text">
+                <div class="sync-hint" id="syncv2-cloudflare-hint"></div>
+              </div>
+              <div class="row-actions">
+                <button id="btn-syncv2-email-login" class="btn btn-primary btn-sm" data-i18n="btnSyncV2EmailLogin">登录</button>
+              </div>
+            </div>
+          </div>
+          <div id="syncv2-account" class="card-row hidden">
+            <div class="row-text">
+              <div class="row-title" id="syncv2-account-name">—</div>
+              <div class="row-sub" id="syncv2-account-sub">—</div>
+            </div>
+            <div class="row-actions">
+              <button id="btn-syncv2-logout" class="btn btn-muted btn-sm" data-i18n="btnSyncV2Logout">退出登录</button>
+            </div>
+          </div>
+          <div class="card-row" id="syncv2-hint-row">
+            <div class="row-text">
+              <div class="sync-hint" id="syncv2-hint"></div>
+            </div>
+          </div>
+        </div>
+
         <!-- 未登录：注册/登录入口（邮箱验证码两态表单） -->
         <div id="sync-login" class="card">
           <div class="card-row">
@@ -341,7 +418,7 @@
 
         <!-- 已登录：账号信息 + 同步状态 -->
         <div id="sync-account" class="card hidden">
-          <div class="card-row">
+          <div class="card-row" id="sync-account-head">
             <div class="row-text">
               <div class="row-title" id="sync-account-email">—</div>
               <div class="row-sub" id="sync-status-line">—</div>
@@ -369,7 +446,7 @@
               <button id="btn-sync-apply" class="btn btn-primary btn-sm hidden" data-i18n="btnSyncApply">重启生效</button>
             </div>
           </div>
-          <div class="card-row">
+          <div class="card-row" id="sync-account-foot">
             <div class="row-text">
               <div class="sync-hint" id="sync-account-hint"></div>
             </div>
@@ -384,7 +461,7 @@
               <div class="row-title" data-i18n="filesTitle">文件同步</div>
               <div class="row-sub" data-i18n="filesSub">自选文件或文件夹随账号同步</div>
             </div>
-            <div class="row-actions">
+            <div class="row-actions" id="files-actions">
               <button id="btn-files-add-file" class="btn btn-outline btn-sm" data-i18n="btnFilesAddFile">添加文件</button>
               <button id="btn-files-add-dir" class="btn btn-outline btn-sm" data-i18n="btnFilesAddDir">添加文件夹</button>
               <button id="btn-files-sync" class="btn btn-ghost btn-sm" data-i18n="btnFilesSync">立即同步</button>
@@ -393,7 +470,7 @@
           <div class="card-row" id="files-loggedout-row">
             <div class="row-text">
               <div class="row-sub" data-i18n="filesLoggedOutHint">
-                登录账号后同步文件，这里会显示已同步的文件与剩余容量。
+                离线：以下为已同步到本地的文件，当前不会上传或同步
               </div>
             </div>
           </div>

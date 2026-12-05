@@ -125,6 +125,16 @@ type ConfigInfo struct {
 	DesktopRunning   bool   `json:"desktopRunning"`   // 官方桌面端是否正在运行
 	DesktopChannel   string `json:"desktopChannel"`   // 官方桌面端更新通道（固定 Nightly）
 	DesktopFeedURL   string `json:"desktopFeedURL"`   // 官方桌面端更新源地址
+
+	SyncProvider         string `json:"syncProvider"`
+	SyncOneDriveClientID string `json:"syncOneDriveClientId"`
+	SyncOneDriveTenant   string `json:"syncOneDriveTenant"`
+	SyncOneDriveRedirect string `json:"syncOneDriveRedirect"`
+	SyncCloudflareURL    string `json:"syncCloudflareUrl"`
+	SyncAccountID        string `json:"syncAccountId"`
+	SyncAccountName      string `json:"syncAccountName"`
+	SyncAccountEmail     string `json:"syncAccountEmail"`
+	SyncDeviceID         string `json:"syncDeviceId"`
 }
 
 func (a *App) GetConfig() ConfigInfo {
@@ -154,6 +164,16 @@ func (a *App) GetConfig() ConfigInfo {
 		DesktopRunning:   desktop.Installed && desktopAppProcessRunning(desktop),
 		DesktopChannel:   desktop.Channel,
 		DesktopFeedURL:   desktop.FeedURL,
+
+		SyncProvider:         syncProviderPref,
+		SyncOneDriveClientID: syncOneDriveClientID,
+		SyncOneDriveTenant:   syncOneDriveTenant,
+		SyncOneDriveRedirect: syncOneDriveRedirect,
+		SyncCloudflareURL:    syncCloudflareURL,
+		SyncAccountID:        syncAccountID,
+		SyncAccountName:      syncAccountName,
+		SyncAccountEmail:     syncAccountEmail,
+		SyncDeviceID:         syncDeviceID,
 	}
 }
 

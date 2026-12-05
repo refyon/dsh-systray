@@ -38,7 +38,15 @@ ap.add_argument("--from-render", default=None,
                 help="渲染器产出的素材目录（默认 docs/.shots-parts），用于核对排版与画面文字")
 a = ap.parse_args()
 
-REAL_TOKENS = ["lenovo", "Lenovo", "LENOVO", "agent-env", "D:\\Desktop"]
+import getpass
+
+REAL_TOKENS = []
+_user = getpass.getuser()
+if _user:
+    REAL_TOKENS.append(_user)
+_workspace = os.path.basename(os.path.dirname(os.path.dirname(ROOT)))
+if _workspace and _workspace not in ("plugins", ""):
+    REAL_TOKENS.append(_workspace)
 DEMO_TOKENS = ["demo@example.com", "C:\\\\Users\\\\demo"]
 
 problems = []

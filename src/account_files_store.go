@@ -145,17 +145,27 @@ type fileSyncEntry struct {
 	Error string `json:"error,omitempty"`
 }
 
+// fileSyncBackendFile 某个同步后端已确认的文件摘要，用于切换后端时避免重复上传。
+type fileSyncBackendFile struct {
+	SyncedSha  string `json:"syncedSha,omitempty"`
+	SyncedSize int64  `json:"syncedSize,omitempty"`
+	Rev        int64  `json:"rev,omitempty"`
+}
+
 // fileSyncState filesync.json 的内容。
 type fileSyncState struct {
 	// UserID 清单归属账号：同一账号重新登录时继续用（不再全量重传），换账号才作废。
-	UserID       string           `json:"userId,omitempty"`
-	Entries      []fileSyncEntry  `json:"entries,omitempty"`
-	PendingApply []fileSyncAction `json:"pendingApply,omitempty"`
-	QuotaUsed    int64            `json:"quotaUsed,omitempty"`
-	QuotaLimit   int64            `json:"quotaLimit,omitempty"`
-	QuotaTier    string           `json:"quotaTier,omitempty"`
-	LastSyncedAt int64            `json:"lastSyncedAt,omitempty"`
-	LastError    string           `json:"lastError,omitempty"`
+	UserID string `json:"userId,omitempty"`
+	// Backend 清单归属的同步后端；换后端时保留条目，优先恢复该后端上次的已同步摘要。
+	Backend      string                                    `json:"backend,omitempty"`
+	BackendFiles map[string]map[string]fileSyncBackendFile `json:"backendFiles,omitempty"`
+	Entries      []fileSyncEntry                           `json:"entries,omitempty"`
+	PendingApply []fileSyncAction                          `json:"pendingApply,omitempty"`
+	QuotaUsed    int64                                     `json:"quotaUsed,omitempty"`
+	QuotaLimit   int64                                     `json:"quotaLimit,omitempty"`
+	QuotaTier    string                                    `json:"quotaTier,omitempty"`
+	LastSyncedAt int64                                     `json:"lastSyncedAt,omitempty"`
+	LastError    string                                    `json:"lastError,omitempty"`
 	// 远端改动直接落地后的小字提示：什么时候、应用了多少项（用户要求保留可见痕迹）
 	RemoteAppliedAt    int64 `json:"remoteAppliedAt,omitempty"`
 	RemoteAppliedCount int   `json:"remoteAppliedCount,omitempty"`
@@ -497,15 +507,19 @@ func fileSyncSnapshotLocked() FileSyncStatusInfo {
 		RemoteAppliedAt:    fileSyncCur.RemoteAppliedAt,
 		RemoteAppliedCount: fileSyncCur.RemoteAppliedCount,
 	}
-	out.LoggedIn = accountLoggedIn()
-	// 未登录：文件卡清空内容（容量、列表、进度一律不外露），由前端显示「登录后同步可查看」提示。
-	// 本机清单仍留在 filesync.json 里，重新登录后继续用（不会重传所有文件）。
-	if !out.LoggedIn {
-		return FileSyncStatusInfo{
-			LoggedIn:   false,
-			ReceiveDir: fileSyncReceiveDir(),
-			Entries:    []FileSyncEntryView{},
-		}
+	out.LoggedIn = fileSyncActive()
+	offline := !out.LoggedIn
+	if offline {
+		// 登出后保留本机已同步清单，但所有条目/文件显示为未同步，且不再暴露容量、进度或错误。
+		out.QuotaUsed, out.QuotaLimit, out.QuotaTier = 0, 0, ""
+		out.LastError = ""
+		out.LastSyncedAt = 0
+		out.PendingCount, out.PendingFiles = 0, nil
+		out.Uploading, out.UploadDone, out.UploadTotal, out.UploadBytes, out.UploadSpeedBps = false, 0, 0, 0, 0
+		out.RemoteAppliedAt, out.RemoteAppliedCount = 0, 0
+	} else if syncV2StartupPending.Load() {
+		// 启动恢复/首次对账完成前，即使磁盘上有旧的 lastSyncedAt，也显示同步中。
+		out.Syncing = true
 	}
 
 	for _, e := range fileSyncCur.Entries {
@@ -522,6 +536,9 @@ func fileSyncSnapshotLocked() FileSyncStatusInfo {
 		}
 		if e.Error != "" {
 			view.Status = "error"
+		}
+		if offline {
+			view.Status, view.Error = "offline", ""
 		}
 		rels := make([]string, 0, len(e.Files))
 		for rel := range e.Files {
@@ -543,14 +560,19 @@ func fileSyncSnapshotLocked() FileSyncStatusInfo {
 				Error:   m.Error,
 				Blocked: m.Blocked,
 			}
+			if offline {
+				fv.Status, fv.Error, fv.Blocked, fv.SpeedBps = "offline", "", false, 0
+			}
 			key := fileSyncTaskKey(e.ID, rel)
-			if fileSyncProg.InFlight[key] {
+			if !offline && fileSyncProg.InFlight[key] {
 				fv.Status = "uploading" // 本轮在传：行内显示「同步中」
 			}
-			if sp := fileSyncProg.FileSpeeds[key]; sp > 0 {
-				fv.SpeedBps = sp
+			if !offline {
+				if sp := fileSyncProg.FileSpeeds[key]; sp > 0 {
+					fv.SpeedBps = sp
+				}
 			}
-			if m.Blocked {
+			if !offline && m.Blocked {
 				out.BlockedCount++
 			}
 			// 条目状态 = 文件状态的最高优先级（错误 > 同步中 > 待同步 > 已在本机移除 > 已同步）：
@@ -560,7 +582,7 @@ func fileSyncSnapshotLocked() FileSyncStatusInfo {
 			}
 			view.Files = append(view.Files, fv)
 		}
-		if fileSyncEntryHasPendingDownloadLocked(e.ID) && fileSyncStatusRank(view.Status) < 2 {
+		if !offline && fileSyncEntryHasPendingDownloadLocked(e.ID) && fileSyncStatusRank(view.Status) < 2 {
 			view.Status = "pending"
 		}
 		out.Entries = append(out.Entries, view)

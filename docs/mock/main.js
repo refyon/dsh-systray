@@ -49,6 +49,8 @@ const state = {
   shotScroll: "",       // 截图模式内容区滚动量（bottom/像素/空）
   launchResolved: "",   // 当前生效的启动方式（web|desktop）：切换后插件清单要按新环境重拉
   filesEntries: [],     // 文件同步条目快照（Go FileSyncStatusInfo.entries）：行内操作按 id 取显示名
+  filesUploading: false,
+  filesCancelRequested: false,
 };
 
 // ==================== 界面语言（en 字典；默认 DOM 为中文，zh↔en 就地双向切换） ====================
@@ -59,6 +61,21 @@ const I18N_EN = {
   navSync: "Data sync",
   syncLoginTitle: "Sign in",
   syncLoginSub: "Signing in with an email code keeps your start-at-login switch, Harness version and online plugins in sync across machines; the first sign-in with an email registers it. Machine-specific settings (directories, ports) and local plugins are never uploaded.",
+  syncv2Title: "Sync account",
+  syncv2Sub: "Sign in to a storage backend and synced data is kept in the .dsh-systray directory.",
+  syncv2Provider: "Sync backend",
+  syncv2OneDriveHint: "The browser opens the Microsoft sign-in page.",
+  btnSyncV2OneDriveLogin: "Sign in to OneDrive",
+  btnSyncV2Logout: "Sign out",
+  syncv2EmailTitle: "Email",
+  syncv2EmailSub: "Sign in with an email verification code.",
+  syncv2CodeTitle: "Verification code",
+  syncv2CodeSub: "Enter the 6-digit code you received.",
+  btnSyncV2SendCode: "Send code",
+  btnSyncV2EmailLogin: "Sign in",
+  syncv2SettingsTitle: "Settings sync",
+  syncv2SettingsSync: "Sync now",
+  syncv2SettingsApply: "Apply changes",
   syncEmailTitle: "Email",
   syncEmailSub: "The code is sent to this address and stays valid for 10 minutes",
   syncEmailPh: "you@example.com",
@@ -78,7 +95,7 @@ const I18N_EN = {
   btnFilesSync: "Sync now",
   filesPendingTitle: "Some remote changes could not be applied",
   btnFilesApply: "Retry",
-  filesLoggedOutHint: "Sign in to sync files — what you sync and how much room is left will show up here.",
+  filesLoggedOutHint: "Offline: the files already synced locally stay listed but are not uploaded or synced.",
   filesSortLabel: "Sort",
   filesSortName: "Name",
   filesSortSize: "Size",
@@ -350,6 +367,8 @@ const I18N_DYN = {
   "同步中": "Syncing",
   "同步中…": "Syncing…",
   "已同步": "Synced",
+  "未同步": "Not synced",
+  "旧版账号": "Legacy account",
   "待同步 {0} 项": "{0} pending",
   "同步失败": "Sync failed",
   "已登录，尚未同步": "Signed in — not synced yet",
@@ -379,7 +398,26 @@ const I18N_DYN = {
   "已取消应用，剩余改动留待生效": "Apply canceled — the remaining changes stay pending",
   "同步改动已生效：应用 {0} 项": "Synced changes applied: {0} item(s)",
   "已退出登录": "Signed out",
+  "正在浏览器中完成 OneDrive 登录…": "Complete the OneDrive sign-in in your browser…",
+  "请填写邮箱": "Enter your email",
+  "请输入 6 位验证码": "Enter the 6-digit code",
+  "验证码发送中…": "Sending code…",
+  "验证码已发送，{0} 分钟内有效": "Code sent — valid for {0} minutes",
+  "正在登录 Cloudflare 账号…": "Signing in to Cloudflare…",
+  "容量未知": "Capacity unknown",
+  "已用 {0} / {1}": "{0} used of {1}",
+  "剩余 {0}": "{0} free",
+  "已登录": "Signed in",
+  "设置项已是最新": "Settings are up to date",
+  "待应用 {0} 项设置改动": "{0} settings change(s) waiting to apply",
+  "设置同步中…": "Syncing settings…",
+  "正在应用设置改动…": "Applying settings changes…",
+  "设置同步失败：{0}": "Settings sync failed: {0}",
+  "应用设置改动失败：{0}": "Applying settings changes failed: {0}",
+  "最后同步 {0}": "Last sync {0}",
   "{0} 秒后可重发": "Resend in {0}s",
+  "操作过于频繁，请 {0} 秒后重试": "Too many requests — try again in {0}s",
+  "验证码发送次数已达上限，请 {0} 秒后重试": "Verification-code limit reached — try again in {0}s",
   "同步功能尚未就绪": "Sync is not available in this build yet",
   // ---- 启动方式（Web UI / Desktop UI）联动文案，见 applyLaunchMode ----
   "打开 Web UI": "Open Web UI",
@@ -448,6 +486,7 @@ const I18N_DYN = {
   "知道了": "Got it",
   "正在读取所选内容…": "Reading the selection…",
   "正在上传 {0}/{1}{2}": "Uploading {0}/{1}{2}",
+  "正在取消上传…": "Canceling upload…",
   "{0}：{1}": "{0}: {1}",
   "已加入同步，正在上传…": "Added to sync — uploading…",
   "同步完成": "Sync finished",
@@ -615,7 +654,7 @@ function showPage(name) {
   // 帮助页：进入即刷新服务状态（按钮可用性与警告提示按运行态/令牌可用性渲染）
   if (name === "help") refreshService();
   // 数据同步页：进入即拉取账号状态与同步进度
-  if (name === "sync") { refreshSync(); refreshFiles(); }
+  if (name === "sync") { refreshSync(); refreshFiles(); refreshSyncV2(); }
 }
 
 /** 截图模式：把内容区滚动到 DSH_SYSTRAY_SHOT_SCROLL 指定位置（bottom=最底；数字=像素）。
@@ -669,6 +708,7 @@ async function refreshConfig() {
     refreshPageTitle(); // 页标题不在 data-i18n 静态层里，需在此按已生效的语言重刷
     updatePortHint();
     applyLaunchMode(state.cfg); // 启动方式联动（「打开」按钮、web 专有项显隐/禁用、桌面端卡片文案）
+    refreshSyncV2();
   } catch (e) { console.error("GetConfig", e); }
 }
 
@@ -2619,6 +2659,7 @@ function wireEvents() {
 
   // 账号/同步状态变化（登录、后台同步完成、令牌失效）→ 刷新「数据同步」页与左侧小字状态
   EventsOn("account:changed", () => { refreshSync(); refreshFiles(); });
+  EventsOn("syncv2:changed", () => { refreshSyncV2(); refreshFiles(); });
   // 文件同步状态变化（扫描/上传/对账/应用）→ 刷新文件卡（容量条、列表、待应用）
   EventsOn("files:changed", () => { refreshFiles(); });
 
@@ -2991,6 +3032,7 @@ function renderSyncNavStatus(st) {
 
 /** refreshSync 读取 Go 侧状态并渲染（未打开该页时也刷新左侧小字）。 */
 async function refreshSync() {
+  if (syncV2LoggedIn) return;
   const g = bindings();
   if (!g || typeof g.AccountStatus !== "function") return;
   let st;
@@ -3004,6 +3046,9 @@ async function refreshSync() {
 
   const loginCard = $("sync-login");
   const accCard = $("sync-account");
+  // 旧邮箱账号卡不再作为主入口；网盘卡的登录态由 refreshSyncV2 控制。
+  loginCard?.classList.add("hidden");
+  accCard?.classList.add("hidden");
   if (!loginCard || !accCard) return;
 
   const loggedIn = !!(st && st.loggedIn);
@@ -3030,6 +3075,8 @@ async function refreshSync() {
   } else if (st && (st.expireReason === "session_expired" || st.expireReason === "token_expired")) {
     syncHint("sync-login-hint", tr("登录已过期，请重新登录"), true);
   }
+  loginCard.classList.add("hidden");
+  accCard.classList.add("hidden");
 }
 
 /** startSyncCountdown 发送验证码后的重发倒计时。 */
@@ -3157,14 +3204,380 @@ function doSyncApply() {
   }
 }
 
+// ==================== 数据同步：网盘 Provider（同步 v2） ====================
+
+let syncV2LoggedIn = false;
+let syncV2StatusKnown = false;
+let syncV2PollTimer = null;
+let syncV2ResendTimer = null;
+
+/** refreshSyncV2 读取网盘 Provider 状态并渲染登录卡。 */
+async function refreshSyncV2() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2Status !== "function") return;
+  let st;
+  try {
+    st = await g.SyncV2Status();
+  } catch (err) {
+    console.error("SyncV2Status", err);
+    return;
+  }
+  const cfg = state.cfg || {};
+  const provider = String(st.provider || cfg.syncProvider || "onedrive").toLowerCase();
+  const selected = provider === "cloudflare" ? "cloudflare" : "onedrive";
+  const providerName = selected === "cloudflare" ? "Cloudflare" : "OneDrive";
+  const sel = $("syncv2-provider");
+  if (sel) sel.value = selected;
+
+  const loggedIn = !!(st && st.loggedIn);
+  const legacy = !!(st && st.legacy);
+  syncV2LoggedIn = loggedIn;
+  syncV2StatusKnown = true;
+  const showLogin = !loggedIn;
+  $("syncv2-provider-row")?.classList.toggle("hidden", !showLogin);
+  $("syncv2-onedrive")?.classList.toggle("hidden", !showLogin || selected !== "onedrive");
+  $("syncv2-cloudflare")?.classList.toggle("hidden", !showLogin || selected !== "cloudflare");
+  $("syncv2-card")?.classList.toggle("hidden", loggedIn);
+
+  // 登录后沿用 1.4.1 的账号卡布局：账号/状态在上，服务同步在下，文件同步单独一张卡。
+  $("sync-login")?.classList.add("hidden");
+  $("sync-account")?.classList.toggle("hidden", !loggedIn);
+  $("sync-files")?.classList.remove("hidden");
+  $("syncv2-account")?.classList.add("hidden");
+  $("btn-sync-now")?.classList.toggle("hidden", !loggedIn);
+  // 启动时设置同步可能仍在进行：先隐藏「重启生效」，等 SyncV2SettingsStatus 返回后再决定。
+  $("btn-sync-apply")?.classList.add("hidden");
+  $("btn-sync-logout")?.classList.toggle("hidden", !loggedIn);
+  $("btn-syncv2-logout")?.classList.add("hidden");
+
+  const nav = $("sync-nav-status");
+  if (nav) {
+    nav.textContent = loggedIn ? providerName : "";
+    nav.className = "nav-status";
+  }
+
+  let statusText = tr("已登录");
+  let statusCls = "row-sub";
+  if (loggedIn) {
+    const name = st.accountName || st.accountId || "—";
+    const email = st.email && st.email !== name ? `${name} · ${st.email}` : name;
+    $("sync-account-email").textContent = email;
+    if (legacy) {
+      statusText = tr("已登录");
+      statusCls = "row-sub";
+      if (typeof g.AccountStatus === "function") {
+        try {
+          const acct = await g.AccountStatus();
+          const view = syncStatusView(acct || {});
+          statusText = view.text;
+          statusCls = "row-sub " + (view.cls || "");
+          $("btn-sync-apply")?.classList.toggle("hidden", !(acct && acct.pendingApply && !acct.syncing && !acct.applying));
+          if ($("btn-sync-apply")) $("btn-sync-apply").disabled = !!(acct && (acct.applying || acct.syncing));
+          if ($("btn-sync-now")) $("btn-sync-now").disabled = !!(acct && (acct.syncing || acct.applying));
+        } catch (err) {
+          console.error("AccountStatus", err);
+        }
+      }
+    } else if (typeof g.SyncV2SettingsStatus === "function") {
+      try {
+        const ss = await g.SyncV2SettingsStatus();
+        if (ss.starting) {
+          statusText = tr("正在同步…");
+          statusCls = "row-sub sync-state-busy";
+        } else if (ss.applying) {
+          statusText = tr("正在应用设置改动…");
+          statusCls = "row-sub sync-state-busy";
+        } else if (ss.syncing) {
+          statusText = tr("设置同步中…");
+          statusCls = "row-sub sync-state-busy";
+        } else if (ss.error) {
+          statusText = fmt("设置同步失败：{0}", ss.error);
+          statusCls = "row-sub sync-state-error";
+        } else if (ss.pending > 0) {
+          statusText = fmt("待应用 {0} 项设置改动", ss.pending);
+          statusCls = "row-sub sync-state-pending";
+        } else if (ss.lastSyncAt) {
+          statusText = fmt("已同步 · 最后同步 {0}", new Date(ss.lastSyncAt * 1000).toLocaleString());
+          statusCls = "row-sub sync-state-ok";
+        }
+        $("btn-sync-apply")?.classList.toggle("hidden", !(ss.pending > 0 && !ss.starting && !ss.syncing && !ss.applying));
+        if ($("btn-sync-now")) $("btn-sync-now").disabled = !!ss.applying || !!ss.syncing;
+        if ($("btn-sync-apply")) $("btn-sync-apply").disabled = !!ss.applying || !!ss.syncing;
+        if (ss.starting || ss.syncing || ss.applying) {
+          clearTimeout(syncV2PollTimer);
+          syncV2PollTimer = setTimeout(() => {
+            syncV2PollTimer = null;
+            refreshSyncV2();
+          }, 1000);
+        }
+      } catch (err) {
+        console.error("SyncV2SettingsStatus", err);
+      }
+    }
+    const line = $("sync-status-line");
+    if (line) {
+      line.textContent = `${providerName} · ${statusText}`;
+      line.className = statusCls;
+    }
+    if (st.error) syncHint("sync-account-hint", st.error, true);
+    else syncHint("sync-account-hint", "");
+  }
+  await refreshFiles();
+}
+
+const SYNCV2_NETWORK_BLOCKED = "SYNCV2_NETWORK_BLOCKED:";
+
+function syncV2NetworkBlockedText(err) {
+  const text = String(err || "");
+  const at = text.indexOf(SYNCV2_NETWORK_BLOCKED);
+  return at >= 0 ? text.slice(at + SYNCV2_NETWORK_BLOCKED.length).trim() : "";
+}
+
+async function syncV2HandleCloudflareNetworkBlocked(err) {
+  const text = syncV2NetworkBlockedText(err);
+  if (!text) return "";
+  if (!syncV2LoggedIn) {
+    const g = bindings();
+    if (g && typeof g.SyncV2SetProvider === "function" && $("syncv2-provider")?.value !== "onedrive") {
+      try {
+        await g.SyncV2SetProvider("onedrive");
+        await refreshSyncV2();
+      } catch (_) {
+        // 切换失败也保留下面的提示，用户仍可手动选择后端。
+      }
+    }
+  }
+  syncHint("syncv2-hint", text, true);
+  return text;
+}
+
+const SYNCV2_RATE_LIMITED = "SYNCV2_RATE_LIMITED:";
+
+function syncV2RateLimitSeconds(err) {
+  const text = String(err || "");
+  const at = text.indexOf(SYNCV2_RATE_LIMITED);
+  if (at < 0) return 0;
+  const n = parseInt(text.slice(at + SYNCV2_RATE_LIMITED.length), 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 3600) : 60;
+}
+
+function syncV2StartResendCountdown(sec) {
+  const btn = $("btn-syncv2-send-code");
+  if (!btn) return;
+  if (syncV2ResendTimer) clearInterval(syncV2ResendTimer);
+  let left = Math.max(1, Math.floor(sec));
+  const tick = () => {
+    if (left <= 0) {
+      clearInterval(syncV2ResendTimer);
+      syncV2ResendTimer = null;
+      btn.disabled = false;
+      btn.textContent = curLangCode() === "en" ? I18N_EN.btnSyncV2SendCode : "发送验证码";
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = fmt("{0} 秒后可重发", left);
+    left -= 1;
+  };
+  tick();
+  syncV2ResendTimer = setInterval(tick, 1000);
+}
+
+function syncV2HandleRateLimited(err, hintId) {
+  const sec = syncV2RateLimitSeconds(err);
+  if (!sec) return false;
+  const text = sec > 65
+    ? fmt("验证码发送次数已达上限，请 {0} 秒后重试", sec)
+    : fmt("操作过于频繁，请 {0} 秒后重试", sec);
+  syncHint(hintId, text, true);
+  syncV2StartResendCountdown(sec);
+  return true;
+}
+
+async function syncV2SetProvider() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2SetProvider !== "function") return;
+  const choice = $("syncv2-provider").value;
+  try {
+    await g.SyncV2SetProvider(choice);
+    syncHint("syncv2-hint", "");
+  } catch (err) {
+    syncHint("syncv2-hint", String(err), true);
+  }
+  await refreshSyncV2();
+}
+
+async function syncV2LoginOneDrive() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2LoginOneDrive !== "function") {
+    syncHint("syncv2-hint", tr("同步功能尚未就绪"), true);
+    return;
+  }
+  $("btn-syncv2-onedrive-login").disabled = true;
+  syncHint("syncv2-hint", tr("正在浏览器中完成 OneDrive 登录…"));
+  try {
+    await g.SyncV2LoginOneDrive();
+    syncHint("syncv2-hint", "");
+  } catch (err) {
+    syncHint("syncv2-hint", String(err), true);
+  } finally {
+    $("btn-syncv2-onedrive-login").disabled = false;
+    await refreshSyncV2();
+    await refreshFiles();
+  }
+}
+
+async function syncV2Logout() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2Logout !== "function") return;
+  $("btn-sync-logout").disabled = true;
+  try {
+    await g.SyncV2Logout();
+    syncHint("sync-account-hint", tr("已退出登录"));
+  } catch (err) {
+    syncHint("sync-account-hint", String(err), true);
+  } finally {
+    $("btn-sync-logout").disabled = false;
+    await refreshSyncV2();
+    await refreshFiles();
+  }
+}
+
+async function syncV2SettingsSync() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2SettingsSyncNow !== "function") return;
+  $("btn-sync-now").disabled = true;
+  $("btn-sync-apply").disabled = true;
+  syncHint("sync-account-hint", tr("设置同步中…"));
+  try {
+    await g.SyncV2SettingsSyncNow();
+    syncHint("sync-account-hint", "");
+  } catch (err) {
+    syncHint("sync-account-hint", fmt("设置同步失败：{0}", String(err)), true);
+  } finally {
+    await refreshSyncV2();
+  }
+}
+
+async function syncV2SettingsApply() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2SettingsApply !== "function") return;
+  $("btn-sync-apply").disabled = true;
+  $("btn-sync-now").disabled = true;
+  syncHint("sync-account-hint", tr("正在应用设置改动…"));
+  try {
+    await g.SyncV2SettingsApply();
+    syncHint("sync-account-hint", "");
+  } catch (err) {
+    syncHint("sync-account-hint", fmt("应用设置改动失败：{0}", String(err)), true);
+  } finally {
+    await refreshSyncV2();
+  }
+}
+
+async function syncV2SendEmailCode() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2RequestEmailCode !== "function") return;
+  const email = ($("syncv2-email").value || "").trim();
+  if (!email) { syncHint("syncv2-cloudflare-hint", tr("请填写邮箱"), true); return; }
+  $("btn-syncv2-send-code").disabled = true;
+  syncHint("syncv2-cloudflare-hint", tr("验证码发送中…"));
+  let networkBlocked = "";
+  let rateLimited = false;
+  try {
+    await g.SyncV2SetProvider("cloudflare");
+    const res = await g.SyncV2RequestEmailCode(email);
+    const mins = Math.max(1, Math.round(((res && res.expiresInSec) || 600) / 60));
+    syncHint("syncv2-cloudflare-hint", fmt("验证码已发送，{0} 分钟内有效", mins));
+    syncV2StartResendCountdown((res && res.resendAfterSec) || 60);
+    $("syncv2-code")?.focus();
+  } catch (err) {
+    rateLimited = syncV2HandleRateLimited(err, "syncv2-cloudflare-hint");
+    if (!rateLimited) {
+      networkBlocked = await syncV2HandleCloudflareNetworkBlocked(err);
+      if (!networkBlocked) syncHint("syncv2-cloudflare-hint", String(err), true);
+    }
+  } finally {
+    if (!syncV2ResendTimer) $("btn-syncv2-send-code").disabled = false;
+    await refreshSyncV2();
+    if (networkBlocked) syncHint("syncv2-hint", networkBlocked, true);
+  }
+}
+
+async function syncV2EmailLogin() {
+  const g = bindings();
+  if (!g || typeof g.SyncV2VerifyEmailCode !== "function") {
+    syncHint("syncv2-hint", tr("同步功能尚未就绪"), true);
+    return;
+  }
+  const email = ($("syncv2-email").value || "").trim();
+  const code = ($("syncv2-code").value || "").trim();
+  if (!email) { syncHint("syncv2-cloudflare-hint", tr("请填写邮箱"), true); return; }
+  if (!/^\d{6}$/.test(code)) { syncHint("syncv2-cloudflare-hint", tr("请输入 6 位验证码"), true); return; }
+  $("btn-syncv2-email-login").disabled = true;
+  syncHint("syncv2-cloudflare-hint", tr("正在登录 Cloudflare 账号…"));
+  let networkBlocked = "";
+  let rateLimited = false;
+  try {
+    await g.SyncV2SetProvider("cloudflare");
+    await g.SyncV2VerifyEmailCode(email, code);
+    $("syncv2-code").value = "";
+    syncHint("syncv2-cloudflare-hint", "");
+    syncHint("syncv2-hint", "");
+  } catch (err) {
+    rateLimited = syncV2HandleRateLimited(err, "syncv2-cloudflare-hint");
+    if (!rateLimited) {
+      networkBlocked = await syncV2HandleCloudflareNetworkBlocked(err);
+      if (!networkBlocked) syncHint("syncv2-cloudflare-hint", String(err), true);
+    }
+  } finally {
+    $("btn-syncv2-email-login").disabled = false;
+    await refreshSyncV2();
+    await refreshFiles();
+    if (networkBlocked) syncHint("syncv2-hint", networkBlocked, true);
+  }
+}
+
+function unifySyncCards() {
+  // 保持 1.4.1 的三段布局：账号/服务同步一张卡，文件同步单独一张卡。
+  // 只隐藏旧版邮箱登录入口，不移动现有卡片。
+  $("sync-login")?.classList.add("hidden");
+}
+
+function wireSyncV2() {
+  const sel = $("syncv2-provider");
+  if (!sel) return;
+  sel.addEventListener("change", syncV2SetProvider);
+  $("btn-syncv2-onedrive-login")?.addEventListener("click", syncV2LoginOneDrive);
+  $("btn-syncv2-send-code")?.addEventListener("click", syncV2SendEmailCode);
+  $("btn-syncv2-email-login")?.addEventListener("click", syncV2EmailLogin);
+  $("btn-syncv2-logout")?.addEventListener("click", syncV2Logout);
+  $("btn-syncv2-settings-sync")?.addEventListener("click", syncV2SettingsSync);
+  $("btn-syncv2-settings-apply")?.addEventListener("click", syncV2SettingsApply);
+}
+
+function syncNowDispatch() {
+  if (syncV2LoggedIn && !syncV2LegacyMode) syncV2SettingsSync();
+  else doSyncNow();
+}
+
+function syncApplyDispatch() {
+  if (syncV2LoggedIn && !syncV2LegacyMode) syncV2SettingsApply();
+  else doSyncApply();
+}
+
+function syncLogoutDispatch() {
+  if (syncV2LoggedIn) syncV2Logout();
+  else doSyncLogout();
+}
+
 function wireSync() {
   const send = $("btn-sync-send");
   if (!send) return;
   send.addEventListener("click", doSyncSendCode);
   $("btn-sync-login").addEventListener("click", doSyncLogin);
-  $("btn-sync-logout").addEventListener("click", doSyncLogout);
-  $("btn-sync-now").addEventListener("click", doSyncNow);
-  $("btn-sync-apply").addEventListener("click", doSyncApply);
+  $("btn-sync-logout").addEventListener("click", syncLogoutDispatch);
+  $("btn-sync-now").addEventListener("click", syncNowDispatch);
+  $("btn-sync-apply")?.addEventListener("click", syncApplyDispatch);
   const code = $("sync-code");
   if (code) code.addEventListener("keydown", (e) => { if (e.key === "Enter") doSyncLogin(); });
   const email = $("sync-email");
@@ -3230,6 +3643,7 @@ function filesFmtSize(n) {
 function filesStatusView(status) {
   switch (status) {
     case "synced": return { text: tr("已同步"), cls: "is-ok" };
+    case "offline": return { text: tr("未同步"), cls: "is-queued" };
     case "uploading": return { text: tr("同步中"), cls: "is-active" };
     case "removed-local": return { text: tr("已在本机移除"), cls: "is-queued" };
     case "pending":
@@ -3276,6 +3690,7 @@ function filesStatusRank(status) {
     case "pending":
     case "pending-upload":
     case "pending-download": return 2;
+    case "offline":
     case "removed-local": return 1;
     default: return 0;
   }
@@ -3374,14 +3789,17 @@ function filesRowHtml(o) {
   const view = filesStatusView(o.status);
   const err = o.error ? `<div class="files-err">${esc(o.error)}</div>` : "";
   const actions = [];
-  // 未同步完成的文件只允许移除（本机可能还没有内容，打开无意义）；同步完成的才可打开
-  if (o.status === "removed-local") {
+  const offline = o.status === "offline";
+  // 离线时只保留本机列表，不提供打开/恢复/移除动作，避免触发任何上传或同步。
+  if (!offline && o.status === "removed-local") {
     // 本机文件已被删除（不传播到账号）：提供「重新同步」从账号拉回
     actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="restore" data-entry="${esc(o.entryId)}" data-rel="${esc(o.rel)}">${tr("重新同步")}</button>`);
-  } else if (o.status === "synced") {
+  } else if (!offline && o.status === "synced") {
     actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="open" data-entry="${esc(o.entryId)}" data-rel="${esc(o.rel)}">${tr("打开")}</button>`);
   }
-  actions.push(`<button type="button" class="btn btn-ghost btn-xs files-danger" data-fact="remove" data-entry="${esc(o.entryId)}" data-rel="${esc(o.rel)}" data-dir="${o.isDir ? "1" : "0"}">${tr("移除")}</button>`);
+  if (!offline) {
+    actions.push(`<button type="button" class="btn btn-ghost btn-xs files-danger" data-fact="remove" data-entry="${esc(o.entryId)}" data-rel="${esc(o.rel)}" data-dir="${o.isDir ? "1" : "0"}">${tr("移除")}</button>`);
+  }
   return (
     `<div class="files-row" data-row="${o.isDir ? "dir" : "file"}" ` +
     `data-entry="${esc(o.entryId)}" data-rel="${esc(o.rel)}" data-status="${esc(o.status || "")}">` +
@@ -3402,15 +3820,19 @@ function filesEntryHtml(e) {
   const errText = e.error || (failed ? fmt("{0}：{1}", failed.name, failed.error) : "");
   const err = errText ? `<div class="files-err">${esc(errText)}</div>` : "";
   const actions = [];
+  const offline = e.status === "offline";
   // 条目行：有文件「已在本机移除」时给一个整条目「重新同步」；打开照旧
   const removedCount = (e.files || []).filter((f) => f.status === "removed-local").length;
-  actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="open" data-entry="${esc(e.id)}" data-rel="">${tr("打开")}</button>`);
-  // 把该条目移动到本机的其它位置（系统式移动；文件条目用系统保存对话框，覆盖由系统询问）
-  actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="relocate" data-entry="${esc(e.id)}" title="${esc(tr("移动到本机其它位置"))}">${tr("移动")}</button>`);
-  if (removedCount > 0) {
-    actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="restore" data-entry="${esc(e.id)}" data-rel="">${tr("重新同步")}</button>`);
+  if (!offline) {
+    actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="open" data-entry="${esc(e.id)}" data-rel="">${tr("打开")}</button>`);
+    // 把该条目移动到本机的其它位置（系统式移动；文件条目用系统保存对话框，覆盖由系统询问）
+    actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="relocate" data-entry="${esc(e.id)}" title="${esc(tr("移动到本机其它位置"))}">${tr("移动")}</button>`);
+    if (removedCount > 0) {
+      actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-fact="restore" data-entry="${esc(e.id)}" data-rel="">${tr("重新同步")}</button>`);
+    }
   }
-  const entryActions = actions.join("");
+  const entryActions = actions.join("") + (offline ? "" :
+    `<button type="button" class="btn btn-ghost btn-xs files-danger" data-fact="remove" data-entry="${esc(e.id)}" data-rel="" data-dir="${isDir ? "1" : "0"}">${tr("移除")}</button>`);
   // 本机曾是来源设备、但原路径已不存在（文件被删/移走）：说明为什么这里出现的是副本
   const adoptHint = e.sourcePathMissing
     ? `<div class="files-err">${esc(fmt("源设备原路径 {0} 在本机已不存在，内容已保存为接收目录副本", e.originPath || ""))}</div>`
@@ -3423,9 +3845,7 @@ function filesEntryHtml(e) {
       size: e.size, isDir, count: (e.files || []).length, mtime: e.mtime, localPath: e.path,
     }) + err + adoptHint + `</div>` +
     (view.text ? `<span class="files-badge ${view.cls}">${view.text}</span>` : "") +
-    `<div class="files-actions">${entryActions}` +
-    `<button type="button" class="btn btn-ghost btn-xs files-danger" data-fact="remove" data-entry="${esc(e.id)}" data-rel="" data-dir="${isDir ? "1" : "0"}">${tr("移除")}</button>` +
-    `</div></div>`
+    `<div class="files-actions">${entryActions}</div></div>`
   );
 }
 
@@ -3493,12 +3913,13 @@ function renderFilesCard(st, opts) {
   const card = $("sync-files");
   if (!card) return;
   const forceTree = !!(opts && opts.forceTree);
-  const loggedIn = !!(st && st.loggedIn);
-  // 板块始终可见：未登录时清空内容，只留一行说明（用户要求）
+  const loggedIn = !!(st && st.loggedIn) && (!syncV2StatusKnown || syncV2LoggedIn);
+  // 板块始终可见：离线时仍保留本机已同步清单，但不上传、不同步、不显示容量。
   card.classList.remove("hidden");
   $("files-loggedout-row").classList.toggle("hidden", loggedIn);
+  $("files-actions")?.classList.toggle("hidden", !loggedIn);
   $("files-capacity-row").classList.toggle("hidden", !loggedIn);
-  $("files-list-row").classList.toggle("hidden", !loggedIn);
+  $("files-list-row").classList.remove("hidden");
   $("files-hint-row").classList.toggle("hidden", !loggedIn);
   if (!loggedIn) {
     $("files-pending").classList.add("hidden");
@@ -3506,21 +3927,22 @@ function renderFilesCard(st, opts) {
       const b = $(id);
       if (b) b.disabled = true;
     }
-    return;
   }
 
-  // 容量条
-  const used = Number(st.quotaUsed) || 0;
-  const limit = Number(st.quotaLimit) || 0;
-  const pct = limit > 0 ? Math.min(1, used / limit) : 0;
-  const fill = $("files-capacity-fill");
-  if (fill) {
-    fill.style.width = Math.round(pct * 100) + "%";
-    fill.className = "files-fill" + (pct >= 1 ? " is-danger" : pct >= 0.8 ? " is-warn" : "");
+  // 容量条只在在线时渲染
+  if (loggedIn) {
+    const used = Number(st.quotaUsed) || 0;
+    const limit = Number(st.quotaLimit) || 0;
+    const pct = limit > 0 ? Math.min(1, used / limit) : 0;
+    const fill = $("files-capacity-fill");
+    if (fill) {
+      fill.style.width = Math.round(pct * 100) + "%";
+      fill.className = "files-fill" + (pct >= 1 ? " is-danger" : pct >= 0.8 ? " is-warn" : "");
+    }
+    $("files-capacity-text").textContent = limit > 0
+      ? fmt("已用 {0} / 共 {1} · 剩余 {2}", filesFmtSize(used), filesFmtSize(limit), filesFmtSize(Math.max(0, limit - used)))
+      : tr("正在读取容量…");
   }
-  $("files-capacity-text").textContent = limit > 0
-    ? fmt("已用 {0} / 共 {1} · 剩余 {2}", filesFmtSize(used), filesFmtSize(limit), filesFmtSize(Math.max(0, limit - used)))
-    : tr("正在读取容量…");
 
   // 待应用块
   const pending = $("files-pending");
@@ -3537,6 +3959,10 @@ function renderFilesCard(st, opts) {
   // 列表 / 空态（上传中只更新提示与容量，避免频繁重建 DOM 吞掉点击）
   const entries = filesSortEntries(st.entries || []); // 顶层条目也按当前排序键排列
   state.filesEntries = entries; // 供行内操作按 id 取条目
+  state.filesUploading = !!st.uploading || !!st.syncing;
+  if (state.filesCancelRequested && !st.uploading && !st.syncing) {
+    state.filesCancelRequested = false;
+  }
   // 当前导航位置：条目不存在（被移除/远端删除）时回落到根层，避免停在空目录出不来
   let navEntry = filesNav.entryId ? entries.find((e) => e.id === filesNav.entryId) : null;
   if (filesNav.entryId && !navEntry) { filesNav = { entryId: "", rel: "" }; navEntry = null; }
@@ -3580,8 +4006,10 @@ function renderFilesCard(st, opts) {
   $("btn-files-add-dir").disabled = busy;
   $("btn-files-sync").disabled = busy;
   $("btn-files-apply").disabled = busy;
-  // 提示行：上传进度（带实时速度）优先，其次是应用/同步中、容量不足、失败、最后同步时间
-  if (st.uploading && st.uploadTotal > 0) {
+  // 提示行：取消上传优先于上传进度，避免用户点移除后仍看到「上传中」。
+  if (state.filesCancelRequested && (st.uploading || st.syncing)) {
+    filesHint(tr("正在取消上传…"));
+  } else if (st.uploading && st.uploadTotal > 0) {
     const speed = st.uploadSpeedBps > 0 ? fmt(" · {0}/s", filesFmtSize(st.uploadSpeedBps)) : "";
     filesHint(fmt("正在上传 {0}/{1}{2}", st.uploadDone, st.uploadTotal, speed));
   } else if (busy) {
@@ -3745,11 +4173,19 @@ async function filesDoRelocate(entryId) {
   }
 }
 
+function filesStartCancelHint() {
+  if (!state.filesUploading) return false;
+  state.filesCancelRequested = true;
+  filesHint(tr("正在取消上传…"));
+  return true;
+}
+
 async function filesDoRemove(entryId, rel, isDir) {
   const g = bindings();
   if (!g) return;
   const entry = (state.filesEntries || []).find((e) => e.id === entryId);
   if (!entry) return;
+  const cancelHint = filesStartCancelHint();
   // 移除只影响同步清单：本机文件一律保留（用户决策：不再提供「同时删除本机文件」）
   if (rel === "") {
     const ok = await confirmDialog(
@@ -3757,12 +4193,16 @@ async function filesDoRemove(entryId, rel, isDir) {
       fmt("「{0}」将从账号同步中移除（其它设备上的同一条目也会移除），本机文件保持不动。", entry.name),
       "移除",
     );
-    if (!ok) return;
+    if (!ok) {
+      if (cancelHint) { state.filesCancelRequested = false; refreshFiles(true); }
+      return;
+    }
     try {
       renderFilesCard(await g.FilesRemoveEntry(entryId), { forceTree: true });
       // 正在浏览这个条目时移除它：退回根层，否则会停在已不存在的路径上
       if (filesNav.entryId === entryId) filesNavRoot();
     } catch (err) {
+      state.filesCancelRequested = false;
       filesHint(String(err), true);
     }
     return;
@@ -3772,10 +4212,14 @@ async function filesDoRemove(entryId, rel, isDir) {
     fmt("「{0}」会从账号同步中删除（其它设备上的副本也会删除），本机文件保持不动。", rel),
     "移除",
   );
-  if (!ok) return;
+  if (!ok) {
+    if (cancelHint) { state.filesCancelRequested = false; refreshFiles(true); }
+    return;
+  }
   try {
     renderFilesCard(await g.FilesRemovePath(entryId, rel), { forceTree: true });
   } catch (err) {
+    state.filesCancelRequested = false;
     filesHint(String(err), true);
   }
 }
@@ -3871,7 +4315,9 @@ async function init() {
   wireExport();
   wireImport();
   wireHelp();
+  unifySyncCards();
   wireSync();
+  wireSyncV2();
   wireFiles();
 
   document.querySelectorAll(".nav-item").forEach((b) => {
@@ -3883,6 +4329,7 @@ async function init() {
 
   // 左侧「数据同步」小字状态：启动即渲染一次（未打开该页也要可见）
   refreshSync();
+  refreshSyncV2();
   // 文件同步卡：未打开该页也先取一次（容量条与待应用提示要能立刻反映）
   refreshFiles();
 

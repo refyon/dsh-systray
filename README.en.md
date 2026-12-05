@@ -57,7 +57,7 @@ Lightweight: double-click to start (a loopback-only harness Web service, with pr
 
 Reliable: startup self-checks node / pnpm / harness and installs what is missing; a failed start rolls back to the last known-good state and restarts; plugins incompatible with the current harness are marked "Skipped" with the reason on the About page; "Restart service" takes about 4–5 s and a service process that exits is relaunched within 5 minutes (at most 3 times); dsh-systray / Harness / plugins check for updates independently and roll back on failure; private-repo plugins use GitHub device-flow authorization; the Logs page follows `dsh-systray.log` (including rotated archives).
 
-Portable: account sync (email code sign-in) carries start-at-login, the selected Harness version and online plugins — machine-specific settings and local plugins are never uploaded; file/folder sync follows your account with the items you pick (10 MB per account) through a browser-style list; export/import bundles sessions, plugins and chosen folders into a zip, lists restorable items and prompts on conflicts with backups; config in `config.json`, data in `~/.dsh`.
+Portable: data sync supports OneDrive and Cloudflare email, keeping settings and chosen files in `.dsh-systray`; the legacy email account sync remains available (10 MB per account). Export/import bundles sessions, plugins and chosen folders into a zip, lists restorable items and prompts on conflicts with backups; config in `config.json`, data in `~/.dsh`.
 
 Official Desktop app: when it is detected the tray's "Open Web UI" becomes "Open Desktop UI"; the default launch method is `auto` / `web` / `desktop`, and version, update and reset follow it (Desktop UI uses the official update feed); entries that only affect the tray-managed service are greyed out or hidden in that mode.
 
@@ -106,8 +106,8 @@ Prerequisites: Go 1.21+ and the [Wails CLI v2](https://wails.io/docs/gettingstar
 
 | Platform | Build command (run inside `src/`) |
 | --- | --- |
-| Windows | `wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.4.1"` |
-| macOS | `wails build -s -clean -platform darwin/universal -ldflags "-X main.appVersion=v1.4.1"` |
+| Windows | `wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.5.0"` |
+| macOS | `wails build -s -clean -platform darwin/universal -ldflags "-X main.appVersion=v1.5.0"` |
 
 Output: `src/build/bin/dsh-systray.exe` / `dsh-systray.app`. The version is injected from the CI tag; when omitted it is `dev`, which skips update checks. On Windows add `-webview2 download` to cover machines without WebView2. Development mode: `cd src && wails dev`.
 
@@ -141,7 +141,7 @@ The first start deploys the runtime on your machine: a portable Node.js, pnpm an
 <details>
 <summary>Does it upload my data</summary>
 
-Without account sync the app uploads nothing and the service listens on loopback only. With account sync enabled, the uploaded set is exactly: the start-at-login switch, the selected Harness version (including the prerelease channel) and the list of online plugins — machine-specific settings (directories, ports) and local-source plugins are not synced. File/folder sync is a separate, explicit feature (10 MB per account) that only carries the files and folders you pick.
+Without sync the app uploads nothing and the service listens on loopback only. With data sync enabled, only settings and explicitly selected files go to your chosen backend (OneDrive app folder / Cloudflare), and credentials stay in a local 0600 file; the legacy email account sync still only uploads start-at-login, the Harness version and the online plugin list.
 </details>
 
 <details>
@@ -173,7 +173,8 @@ Yes. This app is only a launcher: Harness lives in the harness directory and its
 - The builds are unsigned: the macOS build is not notarized and the Windows build is not code-signed, so the first run needs a manual allow.
 - The app is not sandboxed: it writes to `~/.dsh` and to its own config directory, and adds a registry entry (Windows) or login item (macOS) when start-at-login is on.
 - At runtime it downloads and provisions Node.js, pnpm and DeepSeek Harness on your machine; those components keep their own upstream licences.
-- Synced files are capped at 10 MB per account and only cover the items you explicitly select.
+- File sync capacity: Cloudflare is limited to 10 MB per account; OneDrive follows its own quota and per-file limits.
+- Upgrading from 1.4.1 keeps the Cloudflare sign-in and local file list and migrates them to sync v2; legacy cloud file data is cleaned after migration, so legacy clients can no longer read it.
 - An unofficial tool, unaffiliated with DeepSeek; upstream API or layout changes may affect it.
 
 ## Contributing

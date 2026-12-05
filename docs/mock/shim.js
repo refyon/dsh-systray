@@ -100,6 +100,16 @@
     PreviewRestore: async () => ({ canceled: true, conflict: false, conflicts: 0, tops: [], error: "" }),
     ApplyRestore: noop, CancelRestore: async () => "", RestoreBusy: async () => false, ImportInflight: async () => [],
 
+    // ---- 网盘同步（同步 v2）：预览保持登录态，文件卡与语言交互场景才有数据 ----
+    SyncV2Status: async () => ({
+      provider: "onedrive", loggedIn: true, accountId: "demo", accountName: "Demo User", email: D.email,
+      quotaUsed: D.files.quotaUsed, quotaTotal: D.files.quotaLimit, quotaFree: Math.max(0, D.files.quotaLimit - D.files.quotaUsed),
+      quotaKnown: true, error: "",
+    }),
+    SyncV2SettingsStatus: async () => ({ initialized: true, pending: 0, syncing: false, applying: false, lastSyncAt: D.syncedAt, error: "" }),
+    SyncV2SetProvider: async () => api.SyncV2Status(),
+    SyncV2Logout: async () => ({ provider: "onedrive", loggedIn: false, accountId: "", accountName: "", email: "", quotaUsed: 0, quotaTotal: 0, quotaFree: 0, quotaKnown: false, error: "" }),
+
     // ---- 账号同步（脱敏：演示邮箱与固定同步时间）----
     AccountStatus: async () => ({
       loggedIn: true, email: D.email, deviceId: "", expireReason: "",

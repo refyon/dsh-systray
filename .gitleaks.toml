@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+# 测试代码里包含刻意构造的假 token / 假密码，不应被当成真实凭据。
+[allowlist]
+paths = ['''src/.*_test\.go''']

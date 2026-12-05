@@ -383,7 +383,7 @@ func TestSyncPnpmTokenHelper(t *testing.T) {
 	}
 
 	// 有 token：写回包装器脚本与 npmrc 行
-	ghCredsToken = func() string { return "ghp_probe" }
+	ghCredsToken = func() string { return "probe-token" }
 	if err := syncPnpmTokenHelper(bin); err != nil {
 		t.Fatalf("syncPnpmTokenHelper = %v", err)
 	}
