@@ -401,21 +401,25 @@ func killServer() {
 		if err != nil {
 			return
 		}
+		if pid == os.Getpid() {
+			return // 防御：绝不把 SIGTERM 发给自己
+		}
 		if i == 0 {
 			log.Printf("killing listener pid=%d on port %d", pid, port)
 		}
 		_ = syscall.Kill(pid, syscall.SIGTERM)
 		time.Sleep(200 * time.Millisecond)
 	}
-	if pid, err := findListenerPID(port); err == nil {
+	if pid, err := findListenerPID(port); err == nil && pid != os.Getpid() {
 		log.Printf("listener pid=%d still alive after SIGTERM, force SIGKILL", pid)
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 }
 
 func findListenerPID(port int) (int, error) {
-	// lsof -ti :PORT 输出监听该端口的 PID（可能多行）
-	out, err := exec.Command("lsof", "-ti", fmt.Sprintf(":%d", port)).Output()
+	// 只匹配 LISTEN。不能只用 `lsof -ti :PORT`：那会把“连到该端口”的客户端（浏览器、本应用的健康探测）
+	// 也算进来，killServer 轮询时可能把 SIGTERM 发给自己或浏览器（现场：点「重启生效」后托盘退出）。
+	out, err := exec.Command("lsof", "-nP", "-tiTCP:"+strconv.Itoa(port), "-sTCP:LISTEN").Output()
 	if err != nil {
 		return 0, err
 	}
@@ -869,6 +873,7 @@ func askMoveOverwriteLocal(n int) bool {
 	if shotMode {
 		return true // 截图/演示模式不弹窗
 	}
+	ensureMainWindowForeground()
 	msg := TF("目标位置已有 %d 个同名文件，内容与本机不同。覆盖后这些文件将被替换，不再保留副本。是否继续移动？", n)
 	overwriteLabel := T("覆盖")
 	script := fmt.Sprintf(`display dialog "%s" with title "%s" buttons {%q, %q} default button %q`,

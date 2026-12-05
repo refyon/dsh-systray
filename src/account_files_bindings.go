@@ -190,6 +190,7 @@ var pickRelocateTargetFn = pickRelocateTarget
 //     或改名/换位置都由用户决定；目标已存在时由**系统自己**弹「是否替换」，App 不再多问一次
 //     （所以文件条目覆盖时不再确认；文件夹条目没有这一问，覆盖前由 fileSyncRelocateEntry 补问）。
 func pickRelocateTarget(kind, entryName string) (string, error) {
+	ensureMainWindowForeground()
 	if kind == "dir" {
 		p, err := wruntime.OpenDirectoryDialog(appCtx, wruntime.OpenDialogOptions{Title: T("移动到哪个文件夹")})
 		if err != nil || strings.TrimSpace(p) == "" {
@@ -258,10 +259,11 @@ func fileSyncRelocateEntry(id, newRoot string) (FileSyncStatusInfo, error) {
 
 	moved, conflicts, skipped := 0, 0, 0
 	if !samePath(oldRoot, newRoot) {
-		// 会覆盖目标同名文件（内容不同）时先确认：文件夹条目选的是目录，系统对话框不会替我们问，
-		// 而覆盖后目标原内容不再保留副本——用户不确认就整体不动。
-		if n := fileSyncMoveConflictCount(oldRoot, newRoot); n > 0 && !askMoveOverwriteFn(n) {
-			return fileSyncStatusSnapshot(), errors.New(T("已取消移动（目标位置有同名文件，未改动任何文件）"))
+		// 文件条目的「另存为」对话框已问过覆盖；只有文件夹条目选目录时系统不问，这里补问一次。
+		if kind != "file" {
+			if n := fileSyncMoveConflictCount(oldRoot, newRoot); n > 0 && !askMoveOverwriteFn(n) {
+				return fileSyncStatusSnapshot(), errors.New(T("已取消移动（目标位置有同名文件，未改动任何文件）"))
+			}
 		}
 		moved, conflicts, skipped = fileSyncMoveLocalContent(kind, oldRoot, newRoot)
 	}

@@ -115,7 +115,14 @@ func waitOneDriveCallback(ctx context.Context, redirectURI, wantState, authURL s
 		_, _ = io.WriteString(w, "登录完成，可以关闭此页。")
 	})}
 	go func() { _ = srv.Serve(ln) }()
-	defer srv.Close()
+	// 优雅关闭：等回调响应（「登录完成」页）写完再断开。直接 srv.Close() 会在竞态里截断响应，
+	// 浏览器显示“页面加载出错”，但登录其实已成功（现场偶发）。
+	defer func() {
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelShutdown()
+		_ = srv.Shutdown(shutdownCtx)
+		_ = srv.Close()
+	}()
 
 	if err := browser.OpenURL(authURL); err != nil {
 		return "", "", fmt.Errorf("cloudsync: open OneDrive login browser: %w", err)

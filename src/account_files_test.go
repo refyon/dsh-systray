@@ -390,7 +390,7 @@ func TestFileSyncFilterActions(t *testing.T) {
 		{Kind: "upload", EntryID: "e1", RelPath: "a.txt"},                 // 已同步 → 丢弃
 		{Kind: "download", EntryID: "e1", RelPath: "a.txt", Sha256: "aa"}, // 内容一致 → 丢弃
 		{Kind: "download", EntryID: "e1", RelPath: "b.txt", Sha256: "bb"}, // 保留
-		{Kind: "create_entry", EntryID: "e1", Name: "n"},                  // 已有 → 丢弃
+		{Kind: "create_entry", EntryID: "e1", Name: "n"},                  // 本机有、远端无 → 保留（补登记）
 		{Kind: "create_entry", EntryID: "e2", Name: "m"},                  // 保留
 		{Kind: "remove_entry", EntryID: "e9", Name: "z"},                  // 本机没有 → 丢弃
 		{Kind: "rename_entry", EntryID: "e1", Name: "n"},                  // 同名 → 丢弃
@@ -398,8 +398,8 @@ func TestFileSyncFilterActions(t *testing.T) {
 		{Kind: "remove_file", EntryID: "e1", RelPath: "zz.txt"},           // 本机没有 → 丢弃
 	}
 	out, skipped, orphans := fileSyncFilterActionsLocked(actions, nil)
-	if skipped != 6 {
-		t.Fatalf("应丢弃 6 条，实际 %d（保留 %v）", skipped, out)
+	if skipped != 5 {
+		t.Fatalf("应丢弃 5 条，实际 %d（保留 %v）", skipped, out)
 	}
 	if len(orphans) != 0 {
 		t.Fatalf("本机设备 id 为空时不应判为自家孤儿：%v", orphans)
@@ -408,9 +408,12 @@ func TestFileSyncFilterActions(t *testing.T) {
 	for _, a := range out {
 		kinds = append(kinds, a.Kind+":"+a.EntryID)
 	}
-	want := []string{"download:e1", "create_entry:e2", "rename_entry:e1"}
+	want := []string{"download:e1", "create_entry:e1", "create_entry:e2", "rename_entry:e1"}
 	if strings.Join(kinds, ",") != strings.Join(want, ",") {
 		t.Fatalf("保留动作不对：%v", kinds)
+	}
+	if out2, _, _ := fileSyncFilterActionsLocked([]fileSyncAction{{Kind: "create_entry", EntryID: "e1", Name: "n"}}, map[string]bool{"e1": true}); len(out2) != 0 {
+		t.Fatalf("远端已有条目不应重复补登记：%v", out2)
 	}
 }
 
@@ -2293,6 +2296,38 @@ func TestFileSyncRelocateFileEntryIntoFolder(t *testing.T) {
 	}
 	if err := fileSyncCheckAdoptTarget(dir, "dir"); err != nil {
 		t.Fatalf("文件夹条目选目录应通过：%v", err)
+	}
+}
+
+// TestFileSyncRelocateFileEntryNoSecondAsk 文件条目覆盖：系统「另存为」已问过替换，
+// App 不再弹二次确认（二次弹窗默认按钮是「取消」，第一次移动容易被误取消）。
+func TestFileSyncRelocateFileEntryNoSecondAsk(t *testing.T) {
+	dir := setupFileSyncTest(t)
+	setAccountState(loggedInState())
+
+	src := filepath.Join(dir, "single.txt")
+	fsWriteFile(t, src, "new-local")
+	dst := filepath.Join(dir, "dest", "single.txt")
+	fsWriteFile(t, dst, "old-target")
+	sha := fileSyncHashBytes([]byte("new-local"))
+	fileSyncMu.Lock()
+	fileSyncCur = fileSyncState{Entries: []fileSyncEntry{{
+		ID: "e1", Name: "single.txt", Kind: "file", SourcePath: src, OriginDevice: "dev-peer",
+		Files: map[string]fileSyncLocalFile{"single.txt": {Sha256: sha, SyncedSha: sha}},
+	}}}
+	fileSyncMu.Unlock()
+
+	asked := 0
+	askMoveOverwriteFn = func(n int) bool { asked = n; return false }
+	t.Cleanup(func() { askMoveOverwriteFn = askMoveOverwriteLocal })
+	if _, err := fileSyncRelocateEntry("e1", dst); err != nil {
+		t.Fatalf("文件条目覆盖不该二次确认：%v", err)
+	}
+	if asked != 0 {
+		t.Fatalf("文件条目不应自建覆盖确认，实际问了 n=%d", asked)
+	}
+	if b, err := os.ReadFile(dst); err != nil || string(b) != "new-local" {
+		t.Fatalf("目标应被搬过来的文件覆盖：%v %q", err, string(b))
 	}
 }
 

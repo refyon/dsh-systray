@@ -24,6 +24,30 @@ func TestSnapshotFromOps(t *testing.T) {
 	}
 }
 
+func TestSnapshotFromOpsRepairsMissingEntry(t *testing.T) {
+	blob := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	ops := []cloudsync.Op{
+		{OpID: "1", HLC: cloudsync.HLC{Wall: 1000, Device: "dev-a"}, Type: cloudsync.OpPutFile, EntryID: "e1", RelPath: "note.txt", Blob: blob, Size: 5, MTime: 100},
+		{OpID: "2", HLC: cloudsync.HLC{Wall: 1100, Device: "dev-a"}, Type: cloudsync.OpRemoveEntry, EntryID: "e2"},
+		{OpID: "3", HLC: cloudsync.HLC{Wall: 1200, Device: "dev-a"}, Type: cloudsync.OpPutFile, EntryID: "e2", RelPath: "x.txt", Blob: blob, Size: 1},
+		{OpID: "4", HLC: cloudsync.HLC{Wall: 1300, Device: "dev-a"}, Type: cloudsync.OpPutFile, EntryID: "e3", RelPath: "sub/a.txt", Blob: blob, Size: 1},
+	}
+	snap := SnapshotFromOps(ops)
+	e, ok := snap.Entries["e1"]
+	if !ok || e.Name != "note.txt" || e.Kind != cloudsync.EntryKindFile {
+		t.Fatalf("缺条目登记的根级文件应补最小条目：%+v", snap.Entries)
+	}
+	if _, ok := snap.Files[fileKey("e1", "note.txt")]; !ok {
+		t.Fatalf("files = %+v", snap.Files)
+	}
+	if _, ok := snap.Entries["e2"]; ok {
+		t.Fatalf("已删除条目不应被 put_file 复活：%+v", snap.Entries)
+	}
+	if _, ok := snap.Entries["e3"]; ok {
+		t.Fatalf("非根级路径不应猜条目：%+v", snap.Entries)
+	}
+}
+
 func TestPlanFileActionsDownloadAndCreate(t *testing.T) {
 	snap := SnapshotFromOps(fileOps())
 	actions := PlanFileActions(nil, nil, snap)

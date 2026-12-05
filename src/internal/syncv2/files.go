@@ -2,6 +2,7 @@ package syncv2
 
 import (
 	"sort"
+	"strings"
 
 	"dsh-systray/internal/cloudsync"
 )
@@ -65,6 +66,7 @@ func fileKey(entryID, rel string) string { return entryID + "\x00" + rel }
 // SnapshotFromOps 把文件 op-log 折叠成当前远端状态。
 func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
 	snap := FileSnapshot{Entries: map[string]FileEntryMeta{}, Files: map[string]FileBlobMeta{}}
+	removed := map[string]bool{}
 	for _, op := range ops {
 		switch op.Type {
 		case cloudsync.OpAddEntry:
@@ -79,6 +81,7 @@ func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
 				snap.Entries[op.EntryID] = e
 			}
 		case cloudsync.OpRemoveEntry:
+			removed[op.EntryID] = true
 			delete(snap.Entries, op.EntryID)
 			for key, f := range snap.Files {
 				if f.EntryID == op.EntryID {
@@ -93,7 +96,15 @@ func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
 			}
 		case cloudsync.OpPutFile:
 			if _, ok := snap.Entries[op.EntryID]; !ok {
-				continue
+				if removed[op.EntryID] || strings.Contains(op.RelPath, "/") {
+					continue
+				}
+				// 兼容旧数据：文件已上传但条目登记缺失（迁移/重传曾丢弃 create_entry），
+				// 根级文件按相对路径补最小条目，否则接收端看不到这些文件。
+				snap.Entries[op.EntryID] = FileEntryMeta{
+					ID: op.EntryID, Name: op.RelPath, Kind: cloudsync.EntryKindFile,
+					OriginDevice: op.HLC.Device, CreatedAt: op.HLC.Wall, UpdatedAt: op.HLC.Wall,
+				}
 			}
 			snap.Files[fileKey(op.EntryID, op.RelPath)] = FileBlobMeta{
 				EntryID: op.EntryID, RelPath: op.RelPath, SHA256: op.Blob,

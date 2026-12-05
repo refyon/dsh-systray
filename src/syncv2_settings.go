@@ -219,6 +219,16 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
 	defer cancel()
 
+	splash := startSplash(T("正在应用设置改动…"))
+	setSplashPhase("apply") // 前端据此显示进度视图（v2 应用不支持中途取消，故不带取消按钮）
+	splash.KeepWindow = true
+	harnessOpBusy.Store(true)
+	defer func() {
+		harnessOpBusy.Store(false)
+		splash.Close()
+		setSplashPhaseQuiet("startup")
+	}()
+
 	keys := make([]string, 0, len(syncV2SettingsCur.Pending))
 	for key := range syncV2SettingsCur.Pending {
 		keys = append(keys, key)
@@ -231,8 +241,9 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 		return keys[i] < keys[j]
 	})
 	var failed []string
-	for _, key := range keys {
+	for i, key := range keys {
 		value := syncV2SettingsCur.Pending[key]
+		splash.Update(TF("正在应用同步改动（%d/%d）：%s", i+1, len(keys), accountApplyLabel(key)), float64(i+1)/float64(len(keys)+1))
 		if err := applyKeyTargetWithRetry(ctx, key, value, func(string, float64) {}, 0); err != nil {
 			failed = append(failed, accountApplyLabel(key)+"："+err.Error())
 			continue

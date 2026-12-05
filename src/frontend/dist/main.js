@@ -2688,7 +2688,7 @@ function wireEvents() {
     // 相位复位事件（空文本 + 0 进度）只用于后端复位相位，不应把已收起的进度视图重新拉起：
     // 它若晚于 update:done 到达，窗口就停在进度视图（表现＝更新完成后不退出更新窗口）。
     const phaseReset = !d.text && d.pct === 0;
-    if ((d.phase === "update" || d.phase === "sync") && !phaseReset && state.splashMode !== d.phase) {
+    if ((d.phase === "update" || d.phase === "sync" || d.phase === "apply") && !phaseReset && state.splashMode !== d.phase) {
       showSplash(d.phase, d.text || tr(d.phase === "sync" ? "正在应用同步改动…" : "正在更新…"));
     }
     if (d.phase === "startup" && !phaseReset) {
@@ -3207,6 +3207,7 @@ function doSyncApply() {
 // ==================== 数据同步：网盘 Provider（同步 v2） ====================
 
 let syncV2LoggedIn = false;
+let syncV2LegacyMode = false;
 let syncV2StatusKnown = false;
 let syncV2PollTimer = null;
 let syncV2ResendTimer = null;
@@ -3232,6 +3233,7 @@ async function refreshSyncV2() {
   const loggedIn = !!(st && st.loggedIn);
   const legacy = !!(st && st.legacy);
   syncV2LoggedIn = loggedIn;
+  syncV2LegacyMode = legacy;
   syncV2StatusKnown = true;
   const showLogin = !loggedIn;
   $("syncv2-provider-row")?.classList.toggle("hidden", !showLogin);
@@ -3470,6 +3472,10 @@ async function syncV2SettingsApply() {
   } catch (err) {
     syncHint("sync-account-hint", fmt("应用设置改动失败：{0}", String(err)), true);
   } finally {
+    state.splashMode = "";
+    showSettings();
+    loadPlugins();
+    refreshService();
     await refreshSyncV2();
   }
 }

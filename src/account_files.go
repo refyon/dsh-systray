@@ -891,8 +891,13 @@ func fileSyncFilterActionsLocked(actions []fileSyncAction, remoteIDs map[string]
 			}
 		case "create_entry":
 			if idx >= 0 {
-				skipped++
-				continue
+				// 本机已有、远端缺失（迁移/重传/远端登记丢失）：保留动作，apply 阶段补登记到远端，
+				// 否则远端永远没有条目元数据，其他设备只能看到“有文件、无条目”的空清单。
+				if remoteIDs != nil && remoteIDs[a.EntryID] {
+					skipped++
+					continue
+				}
+				break
 			}
 			// 来源设备就是本机、而本机已无该条目：
 			//   - 本机**有移除记录**（用户在界面点过「移除」，只是服务端那次删除没成功）→ 自家残留，
@@ -939,19 +944,23 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 	}()
 
 	fileSyncMu.Lock()
-
 	fileSyncScanAllLocked()
+	fileSyncMu.Unlock()
 
+	// 网络调用放到锁外：否则界面上的「移动」等操作会被整轮同步阻塞（现场：约 10s 才弹选择框）
 	q, err := remote.Quota(ctx)
 	if err != nil {
+		fileSyncMu.Lock()
 		fileSyncCur.LastError = accountErrorText(err)
 		_ = saveFileSyncStateLocked(fileSyncCur)
+		fileSyncMu.Unlock()
 		if accountErrorCode(err) == accErrUnauthorized {
 			fileSyncInvalidateAuth()
 		}
-		fileSyncMu.Unlock()
 		return res, err
 	}
+
+	fileSyncMu.Lock()
 	// 容量即时落盘：后续步骤（上传/对账）失败也不影响前端把容量条显示出来
 	fileSyncCur.QuotaUsed, fileSyncCur.QuotaTier = q.Used, q.Tier
 	if q.Limit > 0 {
@@ -987,17 +996,23 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 	fileSyncMu.Lock()
 	fileSyncProg.Active = false
 	fileSyncProg.InFlight = map[string]bool{}
+	req := fileSyncBuildRequestLocked()
+	fileSyncMu.Unlock()
 
-	resp, err := remote.Sync(ctx, fileSyncBuildRequestLocked())
+	// 对账同样是网络调用（OneDrive 要逐个拉 op 段），放锁外，避免阻塞界面操作
+	resp, err := remote.Sync(ctx, req)
 	if err != nil {
+		fileSyncMu.Lock()
 		fileSyncCur.LastError = accountErrorText(err)
 		_ = saveFileSyncStateLocked(fileSyncCur)
+		fileSyncMu.Unlock()
 		if accountErrorCode(err) == accErrUnauthorized {
 			fileSyncInvalidateAuth()
 		}
-		fileSyncMu.Unlock()
 		return res, err
 	}
+
+	fileSyncMu.Lock()
 	remoteIDs := make(map[string]bool, len(resp.Entries))
 	for _, e := range resp.Entries {
 		remoteIDs[e.ID] = true
@@ -1013,9 +1028,15 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 	// 自愈：服务端记着「本机创建 + 原路径」，而本机这条却是接收端（老数据 / 曾经丢过清单）
 	// → 这里直接回源路径（用户要求：源设备自动同步回源路径，不靠人工指定）。
 	fileSyncReattachOwnEntriesLocked(resp.Entries)
-	// 自家残留条目：**只清理本机有移除记录的**（用户在界面点过「移除」、服务端那次删除没成功）。
-	// 没有移除记录的条目在上面已按新条目建回本机——清单丢失绝不能导致云端数据被删
-	// （2026-10-06 现场：清单被清空后，这台机器把账号上两个条目连同服务端数据一起删了）。
+	fileSyncCur.LastSyncedAt = fileSyncNow()
+	fileSyncCur.LastError = ""
+	fileSyncLastCheck = fileSyncCur.LastSyncedAt
+	res.Pending = len(apply)
+	fileSyncCur.rememberBackendFilesLocked()
+	_ = saveFileSyncStateLocked(fileSyncCur)
+	fileSyncMu.Unlock()
+
+	// 残留条目清理与容量刷新也是网络调用，放锁外（否则会卡住界面上的「移动」等操作）
 	for _, id := range orphans {
 		if derr := remote.DeleteEntry(ctx, id); derr != nil && accountErrorCode(derr) != accErrNotFound {
 			log.Printf("[files] 清理残留条目 %s 失败（下轮重试）: %v", id, derr)
@@ -1029,16 +1050,12 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 	if q2, qerr := remote.Quota(ctx); qerr == nil {
 		q = q2
 	}
+	fileSyncMu.Lock()
 	if q.Limit > 0 {
 		fileSyncCur.QuotaUsed, fileSyncCur.QuotaLimit, fileSyncCur.QuotaTier = q.Used, q.Limit, q.Tier
 	} else {
 		fileSyncCur.QuotaUsed = q.Used
 	}
-	fileSyncCur.LastSyncedAt = fileSyncNow()
-	fileSyncCur.LastError = ""
-	fileSyncLastCheck = fileSyncCur.LastSyncedAt
-	res.Pending = len(apply)
-	fileSyncCur.rememberBackendFilesLocked()
 	_ = saveFileSyncStateLocked(fileSyncCur)
 	fileSyncMu.Unlock()
 	go syncV2MaybeCleanupLegacy()
@@ -1090,6 +1107,17 @@ type fileSyncApplyResult struct {
 	Entries int // 条目级：新建 / 改名 / 移除条目
 }
 
+// fileSyncLocalEntry 返回本机条目副本。
+func fileSyncLocalEntry(id string) (fileSyncEntry, bool) {
+	fileSyncMu.Lock()
+	defer fileSyncMu.Unlock()
+	idx := fileSyncFindEntryLocked(id)
+	if idx < 0 {
+		return fileSyncEntry{}, false
+	}
+	return fileSyncCur.Entries[idx], true
+}
+
 // fileSyncApplyAll 执行待应用动作：建条目 → 重命名 → 下载 → 删文件 → 移除条目。
 //
 // 安全边界：源设备（本机添加的条目）**不删用户的原始文件**——远端删除只让它停止同步；
@@ -1108,6 +1136,19 @@ func fileSyncApplyAll(ctx context.Context, remote fileSyncRemote) (fileSyncApply
 	for _, a := range pending {
 		switch a.Kind {
 		case "create_entry", "rename_entry":
+			if a.Kind == "create_entry" {
+				if local, ok := fileSyncLocalEntry(a.EntryID); ok {
+					// 本机已有、远端缺失：补登记到远端，其他设备才能看到条目与文件
+					if _, err := remote.CreateEntry(ctx, fileSyncEntryBody{ID: local.ID, Name: local.Name, Kind: local.Kind, SourcePath: local.SourcePath}); err != nil {
+						res.Failed++
+						res.Errors = append(res.Errors, fmt.Sprintf("%s：%s", local.Name, err.Error()))
+						continue
+					}
+					res.Applied++
+					res.Entries++
+					continue
+				}
+			}
 			if err := fileSyncApplyEntryAction(a); err != nil {
 				res.Failed++
 				res.Errors = append(res.Errors, fmt.Sprintf("%s：%s", a.Name, err.Error()))

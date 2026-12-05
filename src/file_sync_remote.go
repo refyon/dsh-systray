@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"sort"
 
 	"dsh-systray/internal/cloudsync"
@@ -113,6 +114,9 @@ func (r *v2FileRemote) Sync(ctx context.Context, req fileSyncRequest) (fileSyncR
 		return fileSyncResponse{}, fileSyncV2Error(err)
 	}
 	snap := syncv2.SnapshotFromOps(ops)
+	if len(req.Entries) > 0 && len(snap.Entries) == 0 {
+		log.Printf("[files] 远端空间缺少条目元数据（本地 %d 条）：本轮不会产生同步动作", len(req.Entries))
+	}
 	localEntries := make([]syncv2.FileLocalEntry, 0, len(req.Entries))
 	for _, e := range req.Entries {
 		localEntries = append(localEntries, syncv2.FileLocalEntry{ID: e.ID, Name: e.Name, Kind: e.Kind, SourcePath: e.SourcePath})
