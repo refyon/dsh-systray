@@ -101,6 +101,13 @@ func pluginDepArg(name, spec string) string {
 	if s == "" {
 		return name
 	}
+	// 账号记录可能带着另一台机器的自建中转地址（<base>/p/<owner>/<repo>/tar.gz/<sha>）：
+	// 该地址只对配置了同一 mirrorBase 的机器可用，直接用会因缺少该 host 凭据而 401，
+	// 还原成 GitHub 原点后由本机 git 凭据安装。
+	if alt, ok := mirrorOriginArg(s); ok && !mirrorTarballFromLocal(s) {
+		logInfo("account", "插件 %s：账号记录里的中转地址不属于本机，改从 GitHub 原点安装", name)
+		return alt
+	}
 	// 自建中转 Worker 启用时：github: spec 改写为固定 commit 的中转 tarball 地址
 	//（解析失败则原样回退，不影响安装）。
 	if mirrorBase != "" {
@@ -227,7 +234,19 @@ func installPluginIntoProfile(dir, profile, name, dep string) error {
 		return errors.New(reason)
 	}
 	if err := runProfileCmd(dir, pnpmCmd(), "add", dep); err != nil {
-		return rollback(fmt.Sprintf("安装 %s 失败：%v", dep, err))
+		// 中转地址不可用（401/网络）时回到 GitHub 原点再试一次：中转只是加速通道，
+		// 失败不应让本机永远清不掉这条同步记录。
+		if alt, ok := mirrorOriginArg(dep); ok {
+			logWarn("account", "插件 %s 经中转地址安装失败，回退 GitHub 原点重试：%v", name, err)
+			if rerr := runProfileCmd(dir, pnpmCmd(), "add", alt); rerr == nil {
+				err = nil
+			} else {
+				err = fmt.Errorf("%v；回退 GitHub 原点仍失败：%v", err, rerr)
+			}
+		}
+		if err != nil {
+			return rollback(fmt.Sprintf("安装 %s 失败：%v", dep, err))
+		}
 	}
 	if err := activateSyncedPlugin(dir, name); err != nil {
 		return rollback(fmt.Sprintf("%s %v，已回退", name, err))

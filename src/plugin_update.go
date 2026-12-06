@@ -1320,6 +1320,24 @@ func mirrorTarballURL(owner, repo, sha string) string {
 // mirrorTarballURLRe 匹配中转 tarball 地址：<base>/p/<owner>/<repo>/tar.gz/<sha>。
 var mirrorTarballURLRe = regexp.MustCompile(`^https?://[^/]+/p/([^/]+)/([^/]+)/tar\.gz/([0-9a-fA-F]{7,40})$`)
 
+// mirrorOriginArg 把中转 tarball 地址还原成 GitHub 原点依赖（github:owner/repo）。
+// 用于本机不能/不该直连该中转 host 的场景（未配置 mirrorBase、或地址来自其它机器）。
+func mirrorOriginArg(spec string) (string, bool) {
+	m := mirrorTarballURLRe.FindStringSubmatch(strings.TrimSpace(spec))
+	if m == nil {
+		return "", false
+	}
+	return "github:" + m[1] + "/" + m[2], true
+}
+
+// mirrorTarballFromLocal 该中转地址是否指向本机配置的 mirrorBase。
+func mirrorTarballFromLocal(spec string) bool {
+	if mirrorBase == "" {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec)), strings.ToLower(mirrorBase)+"/")
+}
+
 // parseMirrorTarballURL 解析中转 tarball 地址（host 必须是配置的 mirrorBase，避免误认第三方 URL）。
 func parseMirrorTarballURL(spec string) (owner, repo, sha string, ok bool) {
 	s := strings.TrimSpace(spec)

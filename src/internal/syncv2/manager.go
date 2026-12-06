@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -161,9 +162,12 @@ func (m *Manager) Restore(ctx context.Context) (Status, error) {
 		if isUnauthorized(err) {
 			_ = m.creds.Delete(ctx, m.provider.ID(), m.cfg.AccountID)
 			m.token = cloudsync.TokenSet{}
+			m.lastErr = err.Error()
+			return m.statusLocked(), err
 		}
-		m.lastErr = err.Error()
-		return m.statusLocked(), err
+		// 账号信息刷新失败（Graph 连接被重置/EOF 等）不影响 token 与已缓存的账号：
+		// 不把原始错误挂到界面，留给后台同步重试（2026-12-06 现场）。
+		log.Printf("[syncv2] 恢复时刷新账号信息失败（沿用本机缓存）: %v", err)
 	}
 	m.lastErr = ""
 	return m.statusLocked(), nil
@@ -421,12 +425,11 @@ func (m *Manager) refreshAccountLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	quota, err := m.provider.Quota(ctx, m.token)
-	if err != nil {
-		return err
-	}
 	m.account = account
-	m.quota = quota
+	// 容量不是登录必需（AppFolder 权限甚至读不到 /me/drive），失败时保留旧值。
+	if quota, qerr := m.provider.Quota(ctx, m.token); qerr == nil {
+		m.quota = quota
+	}
 	return nil
 }
 

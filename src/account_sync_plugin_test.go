@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -249,5 +251,104 @@ func TestRemovePluginSkipsServiceStopForDesktopProfile(t *testing.T) {
 	}
 	if names := profileBundleNames(dir); len(names) != 0 {
 		t.Fatalf("卸载后激活声明应摘除，实际 %v", names)
+	}
+}
+
+// TestPluginDepArgTranslatesForeignMirrorTarball 账号记录里的中转 tarball 地址只对配置了同一
+// mirrorBase 的机器可用：其它地址必须回到 GitHub 原点，否则 pnpm 会因缺少该 host 凭据 401
+// （2026-12-06 现场：另一台机器把自建中转地址上报成插件 spec，本机「重启生效」永远失败）。
+func TestPluginDepArgTranslatesForeignMirrorTarball(t *testing.T) {
+	sha := "d980e21791df7c9a6d00fa5bed506c35941f9487"
+	foreign := "https://other-mirror.example.com/p/refyon/restrict-discipline/tar.gz/" + sha
+	old := mirrorBase
+	t.Cleanup(func() { mirrorBase = old })
+
+	// 本机未配置中转：任何中转地址都不能直接用。
+	mirrorBase = ""
+	if got := pluginDepArg("restrict-discipline", foreign); got != "github:refyon/restrict-discipline" {
+		t.Fatalf("未配置中转时应回到 GitHub 原点，实际 %q", got)
+	}
+	// 本机配置的是另一个中转：地址不属于本机，同样不能用。
+	mirrorBase = "https://mirror.example.com"
+	if got := pluginDepArg("restrict-discipline", foreign); got != "github:refyon/restrict-discipline" {
+		t.Fatalf("foreign 中转地址应回到 GitHub 原点，实际 %q", got)
+	}
+	// 非中转形态的 URL 保持原样。
+	if got := pluginDepArg("pkg", "https://example.com/pkg-1.0.0.tgz"); got != "https://example.com/pkg-1.0.0.tgz" {
+		t.Fatalf("普通 tarball URL 不应被改写，实际 %q", got)
+	}
+}
+
+// TestPortablePluginSpecDropsLocalMirror 上报到账号的 spec 必须跨机可用：本机中转地址
+// 还原成 github:owner/repo，否则对端会拿一个自己没凭据的地址去安装。
+func TestPortablePluginSpecDropsLocalMirror(t *testing.T) {
+	sha := "d980e21791df7c9a6d00fa5bed506c35941f9487"
+	got := portablePluginSpec("https://mirror.example.com/p/refyon/restrict-discipline/tar.gz/" + sha)
+	if got != "github:refyon/restrict-discipline" {
+		t.Fatalf("中转地址应还原成 GitHub 原点，实际 %q", got)
+	}
+	if got := portablePluginSpec("github:refyon/restrict-discipline"); got != "github:refyon/restrict-discipline" {
+		t.Fatalf("普通 spec 不应被改写，实际 %q", got)
+	}
+}
+
+// TestAccountKeyTargetSatisfiedAcceptsMirrorTarballSpec 「本机已满足」必须按语义判断：
+// 账号记录里的 spec 是别处的写法（中转地址），本机同 repo 同版本时不能判成待生效。
+func TestAccountKeyTargetSatisfiedAcceptsMirrorTarballSpec(t *testing.T) {
+	old := accountLocalPluginValueFn
+	accountLocalPluginValueFn = func(profile, name string) (pluginOpValue, bool) {
+		if profile != accountPluginProfile || name != "restrict-discipline" {
+			return pluginOpValue{}, false
+		}
+		return pluginOpValue{Action: "update", Spec: "github:refyon/restrict-discipline", Source: "github", Version: "2.1.1"}, true
+	}
+	t.Cleanup(func() { accountLocalPluginValueFn = old })
+
+	sha := "d980e21791df7c9a6d00fa5bed506c35941f9487"
+	raw, err := json.Marshal(pluginOpValue{
+		Action:  "update",
+		Spec:    "https://dsh-mirror.example.com/p/refyon/restrict-discipline/tar.gz/" + sha,
+		Source:  "github",
+		Version: "2.1.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !accountKeyTargetSatisfied(accountPluginKey("restrict-discipline"), raw) {
+		t.Fatal("本机同 repo 同版本、仅 spec 写法不同时应视为已满足（否则待生效永远清不掉）")
+	}
+}
+
+// TestInstallPluginFallsBackToGitHubOrigin 中转地址安装失败（401/网络）时要回退 GitHub 原点：
+// 中转只是加速通道，不能因为它的凭据问题让同步记录永远失败。
+func TestInstallPluginFallsBackToGitHubOrigin(t *testing.T) {
+	oldPref := launchTargetPref
+	launchTargetPref = launchTargetWeb
+	t.Cleanup(func() { launchTargetPref = oldPref })
+
+	dir := writeProfileFixture(t, `"pkg-a":"^1.0.0"`, `"@deepseek-ai/dsh-base"`)
+	stubPluginImportCheck(t, "", "")
+	sha := "d980e21791df7c9a6d00fa5bed506c35941f9487"
+	mirrorURL := "https://mirror.example.com/p/refyon/restrict-discipline/tar.gz/" + sha
+
+	var calls [][]string
+	oldRun := runProfileCmdFn
+	runProfileCmdFn = func(_ string, _ string, args ...string) error {
+		calls = append(calls, append([]string(nil), args...))
+		if len(calls) == 1 {
+			return errors.New("401 Unauthorized")
+		}
+		return nil
+	}
+	t.Cleanup(func() { runProfileCmdFn = oldRun })
+
+	if err := installPluginIntoProfile(dir, "desktop", "pkg-a", mirrorURL); err != nil {
+		t.Fatalf("回退 GitHub 原点成功后不应报错: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("应执行两次 pnpm add，实际 %d 次: %v", len(calls), calls)
+	}
+	if got := calls[1][len(calls[1])-1]; got != "github:refyon/restrict-discipline" {
+		t.Fatalf("回退参数 = %q, want github:refyon/restrict-discipline", got)
 	}
 }

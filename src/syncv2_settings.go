@@ -281,6 +281,14 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 			continue
 		}
 		value := syncV2SettingsCur.Pending[key]
+		// 本机已满足目标值时不重装：账号记录里的 spec 可能只是另一台机器的写法
+		// （如自建中转地址），照搬会因缺少该 host 凭据失败且永远清不掉待生效。
+		if accountKeyTargetSatisfied(key, value) {
+			logInfo("syncv2", "本机已满足同步目标，跳过应用：%s", key)
+			delete(syncV2SettingsCur.Pending, key)
+			syncV2SettingsCur.Baseline[key] = value
+			continue
+		}
 		splash.Update(TF("正在应用同步改动（%d/%d）：%s", i+1, len(keys), accountApplyLabel(key)), float64(i+1)/float64(len(keys)+1))
 		if err := applyKeyTargetWithRetry(ctx, key, value, func(string, float64) {}, 0); err != nil {
 			failed = append(failed, accountApplyLabel(key)+"："+err.Error())

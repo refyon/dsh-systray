@@ -56,6 +56,16 @@ func isOnlinePluginSource(source string) bool {
 	}
 }
 
+// portablePluginSpec 账号记录只存跨机可用的依赖声明：本机自建中转的 tarball 地址
+// 还原成 github:owner/repo——它只对配置了同一 mirrorBase 的机器可用。
+func portablePluginSpec(spec string) string {
+	s := strings.TrimSpace(spec)
+	if alt, ok := mirrorOriginArg(s); ok {
+		return alt
+	}
+	return s
+}
+
 // accountSyncKick 触发一次异步上报：不阻塞调用方；失败只记录状态，由后台重试。
 func accountSyncKick() {
 	accountMu.Lock()
@@ -439,7 +449,7 @@ func formatAccountTime(ts int64) string {
 // accountReportReconciledPlugin 登记一条对账补报（入队 + 立刻试上报；失败留队列由后台重试）。
 // 键按插件所属 profile 生成：桌面端环境的记录不会覆盖 web 环境的同名插件。
 func accountReportReconciledPlugin(lp accountLocalPlugin, action, why string) {
-	val := pluginOpValue{Action: action, Spec: lp.Spec, Source: lp.Source, Version: lp.Version}
+	val := pluginOpValue{Action: action, Spec: portablePluginSpec(lp.Spec), Source: lp.Source, Version: lp.Version}
 	if err := accountEnqueueOp(accountPluginKeyFor(lp.Profile, lp.Name), val); err != nil {
 		logWarn("account", "插件对账补报登记失败 %s: %v", lp.Name, err)
 		return
@@ -516,6 +526,7 @@ func reportPluginBatchChanges(tasks []*pluginOpTask) {
 				val.Spec = val.Version
 			}
 		}
+		val.Spec = portablePluginSpec(val.Spec)
 		// 按插件所在环境逐个上报：同一插件可能同时装在 web 与 desktop（行级 locs 横跨两者）。
 		// 声明里不含任何同步 profile（旧布局 profiles 根）时沿用默认 profile 的键，
 		// 与扩展前的上报行为保持一致。

@@ -809,7 +809,7 @@ func collectBaselineOps() []accountOp {
 		if row.Version == "" {
 			action = "install"
 		}
-		val := pluginOpValue{Action: action, Spec: row.Spec, Source: row.Source, Version: row.Version}
+		val := pluginOpValue{Action: action, Spec: portablePluginSpec(row.Spec), Source: row.Source, Version: row.Version}
 		for _, profile := range syncedProfilesOf(row.Profile) {
 			appendOp(accountPluginKeyFor(profile, row.Name), val) // 每个环境一条记录（键含 profile）
 		}
