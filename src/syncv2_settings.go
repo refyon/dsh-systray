@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -129,10 +130,39 @@ func syncV2SettingsOnAccountSwitch(userID, backend string) {
 	}
 }
 
+func syncV2SettingsKeyApplicable(key string) bool {
+	if !strings.HasPrefix(key, "plugin:") {
+		return true
+	}
+	profile, _, ok := splitPluginKey(key)
+	if !ok {
+		return true
+	}
+	if pluginProfileAvailable(profile) {
+		return true
+	}
+	logPluginProfileSkipped(key, profile)
+	return false
+}
+
+func syncV2PruneUnavailablePendingLocked() {
+	changed := false
+	for key := range syncV2SettingsCur.Pending {
+		if !syncV2SettingsKeyApplicable(key) {
+			delete(syncV2SettingsCur.Pending, key)
+			changed = true
+		}
+	}
+	if changed {
+		_ = saveSyncV2SettingsLocked()
+	}
+}
+
 func (a *App) SyncV2SettingsStatus() SyncV2SettingsStatus {
 	syncV2SettingsMu.Lock()
 	defer syncV2SettingsMu.Unlock()
 	loadSyncV2SettingsLocked()
+	syncV2PruneUnavailablePendingLocked()
 	return SyncV2SettingsStatus{
 		Pending:    len(syncV2SettingsCur.Pending),
 		Starting:   syncV2StartupPending.Load(),
@@ -189,8 +219,12 @@ func (a *App) syncV2SettingsSyncLocked(settings *cloudsync.SettingsStore) (SyncV
 		delete(syncV2SettingsCur.Pending, up.Key)
 	}
 	for _, p := range plan.Pending {
+		if !syncV2SettingsKeyApplicable(p.Key) {
+			continue
+		}
 		syncV2SettingsCur.Pending[p.Key] = p.Value
 	}
+	syncV2PruneUnavailablePendingLocked()
 	syncV2SettingsCur.Seen = plan.Seen
 	syncV2SettingsCur.Baseline = local
 	syncV2SettingsCur.Initialized = true
@@ -242,6 +276,10 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 	})
 	var failed []string
 	for i, key := range keys {
+		if !syncV2SettingsKeyApplicable(key) {
+			delete(syncV2SettingsCur.Pending, key)
+			continue
+		}
 		value := syncV2SettingsCur.Pending[key]
 		splash.Update(TF("正在应用同步改动（%d/%d）：%s", i+1, len(keys), accountApplyLabel(key)), float64(i+1)/float64(len(keys)+1))
 		if err := applyKeyTargetWithRetry(ctx, key, value, func(string, float64) {}, 0); err != nil {
