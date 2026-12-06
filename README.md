@@ -106,10 +106,10 @@
 
 | 平台 | 构建命令（在 `src/` 下执行） |
 | --- | --- |
-| Windows | `wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.5.2"` |
-| macOS | `wails build -s -clean -platform darwin/universal -ldflags "-X main.appVersion=v1.5.2"` |
+| Windows | `wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.1.0"` |
+| macOS | `wails build -s -clean -platform darwin/universal -ldflags "-X main.appVersion=v1.1.0"` |
 
-产物：`src/build/bin/dsh-systray.exe` / `dsh-systray.app`。版本号由 CI 按 tag 注入，省略时为 `dev`（跳过更新检查）；Windows 可加 `-webview2 download` 为未预装 WebView2 的机器兜底。开发模式：`cd src && wails dev`。
+产物：`src/build/bin/dsh-systray.exe` / `dsh-systray.app`。命令里的版本号是固定示例，不随发版更新；实际版本由 CI 按 tag 注入，省略时为 `dev`（跳过更新检查）；Windows 可加 `-webview2 download` 为未预装 WebView2 的机器兜底。开发模式：`cd src && wails dev`。
 
 调试环境变量：`DSH_SYSTRAY_PORT`、`DSH_SYSTRAY_HARNESS_DIR`、`DSH_SYSTRAY_STARTUP_TIMEOUT`、`DSH_SYSTRAY_LOG_DIR`、`DSH_SYSTRAY_LANG`、`DSH_SYSTRAY_PROXY`。
 

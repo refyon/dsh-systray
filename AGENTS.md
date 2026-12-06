@@ -25,7 +25,7 @@
 
 ```bash
 # 构建（Windows 也可用 scripts\build.ps1；必须走 wails build，纯 go build 会命中 Wails 错误桩并丢失图标）
-cd src && wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.5.2"
+cd src && wails build -s -clean -platform windows/amd64 -ldflags "-X main.appVersion=v1.1.0"
 
 # 测试
 cd src && go test ./...                      # Go 回归（服务守护 / 更新 / 同步 / 导入导出）
@@ -47,6 +47,7 @@ node scripts/check-frontend-lang.mjs         # 真实浏览器 7 页 × 中英�
 - **新增 Go 导出方法后**：`wails generate module` 在本机可能静默不产出（exit 0 但无 `frontend/wailsjs`）。前端通过 `window.go.main.App.*` 运行时反射调用绑定，因此绑定文件缺失不影响出包；不要为了让生成器跑通而改构建流程。
 - **启动方式双路径**（Web UI / 官方桌面端）：仅某一路径成立的条目用声明式标记 `data-only-web` / `data-only-desktop`，不要在 JS 里逐个判 id；具破坏性的操作（切换启动方式、重置）必须先 `confirmDialog`。
 - 大改动先开 issue 讨论（[design_discussion](.github/ISSUE_TEMPLATE/design_discussion.yml)）再动手，避免返工。
+- **发版不改文档版本**：`AGENTS.md`、`README.md`、`README.en.md` 里的版本示例固定为 `1.1.0`；发版只更新 `docs/RELEASE_NOTES.md` 与 `docs/index.html` 的版本 chip，不得为版本号改这三个文件。
 
 ## 性能与体量红线
 
