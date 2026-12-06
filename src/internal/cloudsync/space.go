@@ -33,6 +33,15 @@ type Space struct {
 	deviceID string
 	clock    *Clock
 	mu       sync.Mutex
+	opMu     sync.Mutex
+	opCache  map[string]cachedOps
+}
+
+type cachedOps struct {
+	etag  string
+	size  int64
+	mtime time.Time
+	ops   []Op
 }
 
 func NewSpace(store ObjectStore, deviceID string, clock *Clock) (*Space, error) {
@@ -113,32 +122,94 @@ func (s *Space) LoadOps(ctx context.Context) ([]Op, error) {
 		}
 		return nil, err
 	}
-	var ops []Op
+	var cached []cachedSegment
+	var pending []ObjectInfo
+	nextCache := map[string]cachedOps{}
+	s.opMu.Lock()
+	cache := make(map[string]cachedOps, len(s.opCache))
+	for path, entry := range s.opCache {
+		cache[path] = entry
+	}
+	s.opMu.Unlock()
 	for _, obj := range objects {
 		if !strings.HasSuffix(obj.Path, ".json") {
 			continue
 		}
-		r, err := s.store.Get(ctx, obj.Path)
-		if err != nil {
-			return nil, err
+		if entry, ok := cache[obj.Path]; ok && cachedObjectMatches(obj, entry) {
+			cached = append(cached, cachedSegment{entry: entry})
+			nextCache[obj.Path] = entry
+			continue
 		}
-		data, err := readAllLimit(r, 16<<20)
-		if err != nil {
-			return nil, err
-		}
-		var segment []Op
-		if err := json.Unmarshal(data, &segment); err != nil {
-			return nil, fmt.Errorf("cloudsync: decode op segment %s: %w", obj.Path, err)
-		}
-		for _, op := range segment {
-			if err := op.Validate(); err != nil {
-				return nil, fmt.Errorf("cloudsync: invalid op in %s: %w", obj.Path, err)
+		pending = append(pending, obj)
+	}
+
+	// OneDrive 等后端每个日志段都要一次 GET；有界并发拉取，避免几十段串行拖慢同步。
+	type fetchResult struct {
+		obj  ObjectInfo
+		data []byte
+		err  error
+	}
+	results := make([]fetchResult, len(pending))
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, obj := range pending {
+		wg.Add(1)
+		go func(i int, obj ObjectInfo) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			r, err := s.store.Get(ctx, obj.Path)
+			if err != nil {
+				results[i] = fetchResult{obj: obj, err: err}
+				return
 			}
+			data, err := readAllLimit(r, 16<<20)
+			results[i] = fetchResult{obj: obj, data: data, err: err}
+		}(i, obj)
+	}
+	wg.Wait()
+
+	ops := make([]Op, 0, len(cached)*4)
+	for _, segment := range cached {
+		for _, op := range segment.entry.ops {
 			s.clock.Observe(op.HLC)
 			ops = append(ops, op)
 		}
 	}
+	for _, result := range results {
+		if result.err != nil {
+			return nil, result.err
+		}
+		var segment []Op
+		if err := json.Unmarshal(result.data, &segment); err != nil {
+			return nil, fmt.Errorf("cloudsync: decode op segment %s: %w", result.obj.Path, err)
+		}
+		for _, op := range segment {
+			if err := op.Validate(); err != nil {
+				return nil, fmt.Errorf("cloudsync: invalid op in %s: %w", result.obj.Path, err)
+			}
+			s.clock.Observe(op.HLC)
+			ops = append(ops, op)
+		}
+		nextCache[result.obj.Path] = cachedOps{
+			etag: result.obj.ETag, size: result.obj.Size, mtime: result.obj.ModTime, ops: segment,
+		}
+	}
+	s.opMu.Lock()
+	s.opCache = nextCache
+	s.opMu.Unlock()
 	return SortOps(ops), nil
+}
+
+type cachedSegment struct {
+	entry cachedOps
+}
+
+func cachedObjectMatches(obj ObjectInfo, entry cachedOps) bool {
+	if obj.ETag != "" && entry.etag != "" {
+		return obj.ETag == entry.etag
+	}
+	return obj.Size == entry.size && obj.ModTime.Equal(entry.mtime)
 }
 
 func (s *Space) AppendOps(ctx context.Context, ops []Op) error {
