@@ -404,6 +404,10 @@ func (m *Manager) ensureFreshTokenLocked(ctx context.Context) error {
 		return err
 	}
 	m.token = token
+	// Access token 已更换：旧 Space 缓存仍持有旧 token，必须丢弃，否则后续设置/文件同步会持续 401。
+	m.space = nil
+	m.spaceGen = 0
+	m.generation++
 	if m.cfg.AccountID != "" {
 		if err := m.creds.Save(ctx, m.provider.ID(), m.cfg.AccountID, token); err != nil {
 			return err

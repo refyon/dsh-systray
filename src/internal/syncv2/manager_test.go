@@ -61,6 +61,10 @@ func TestManagerOneDriveLifecycle(t *testing.T) {
 	if _, err := reloaded.Refresh(ctx); err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
+	oldSpace, err := reloaded.Space(ctx)
+	if err != nil {
+		t.Fatalf("Space before refresh: %v", err)
+	}
 	reloaded.mu.Lock()
 	reloaded.token.ExpiresAt = time.Now().Add(time.Minute)
 	reloaded.token.RefreshToken = "fake-refresh"
@@ -70,7 +74,11 @@ func TestManagerOneDriveLifecycle(t *testing.T) {
 	}
 	reloaded.mu.Lock()
 	gotAccess := reloaded.token.AccessToken
+	newSpace := reloaded.space
 	reloaded.mu.Unlock()
+	if oldSpace == newSpace {
+		t.Fatal("Space cache was not invalidated after token refresh")
+	}
 	if gotAccess != "fake-access-refreshed" {
 		t.Fatalf("token was not refreshed: %q", gotAccess)
 	}
