@@ -202,6 +202,20 @@ func TestPluginInstalledGitRef(t *testing.T) {
 		}
 	})
 
+	// pnpm 把 github: 依赖解析成 git+ssh://git@github.com/...（本机实测）：
+	// 解析不到会装在目标 commit 却校验失败，同步应用整批回退。
+	t.Run("lockfile-ssh", func(t *testing.T) {
+		dir := t.TempDir()
+		body := "packages:\n\n  " + name + "@git+ssh://git@github.com/refyon/" + name + ".git#" + sha + ":\n"
+		if err := os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repo, commit := pluginInstalledGitRef(dir, name)
+		if repo != "refyon/"+name || commit != sha {
+			t.Fatalf("ssh lockfile 解析结果 = (%q, %q)，期望 (refyon/%s, %s)", repo, commit, name, sha)
+		}
+	})
+
 	t.Run("modules-yaml-兜底", func(t *testing.T) {
 		dir := t.TempDir()
 		nm := filepath.Join(dir, "node_modules")
