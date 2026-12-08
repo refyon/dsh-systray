@@ -259,7 +259,9 @@ func (s *Space) PutBlob(ctx context.Context, data []byte) (string, error) {
 	} else if !isNotFound(err) {
 		return "", err
 	}
-	if err := s.store.Put(ctx, objPath, bytes.NewReader(data), int64(len(data)), time.Now()); err != nil {
+	// 落盘前压缩（见 blobcodec.go）：摘要按明文算，内容不变时对象仍复用。
+	encoded := encodeBlob(data)
+	if err := s.store.Put(ctx, objPath, bytes.NewReader(encoded), int64(len(encoded)), time.Now()); err != nil {
 		return "", err
 	}
 	return hash, nil
@@ -273,7 +275,11 @@ func (s *Space) GetBlob(ctx context.Context, hash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := readAllLimit(r, 64<<20)
+	stored, err := readAllLimit(r, 64<<20)
+	if err != nil {
+		return nil, err
+	}
+	data, err := decodeBlob(stored)
 	if err != nil {
 		return nil, err
 	}
