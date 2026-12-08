@@ -1046,9 +1046,30 @@ func onDomReady(ctx context.Context) {
 			}
 		}()
 	}
-	if !autostartLaunch {
+	// 页面就绪时补发一次启动进度状态：启动引导可能在 WebView 加载完成前就结束（服务已在运行、
+	// 无需安装/构建时几乎瞬时完成），那条 splash:done 会早于前端监听器注册而丢失——窗口就永远
+	// 停在「正在准备运行环境…」（2026-12-08 现场）。此时补发收尾，直接切回设置页。
+	switch domReadySplashAction(autostartLaunch, splashActive.Load()) {
+	case "splash":
 		wruntime.EventsEmit(ctx, "ui:show-splash", nil)
+	case "done":
+		notifySplashDone()
 	}
+}
+
+// domReadySplashAction 页面就绪时该发哪个启动进度事件：
+//
+//	"splash" 启动引导仍在跑 → 重新拉起进度视图；
+//	"done"   引导已结束（事件早于监听器会丢）→ 补发收尾，切回设置页；
+//	""       开机自启（窗口隐藏）→ 什么都不发，之后由托盘打开时发 ui:show-settings。
+func domReadySplashAction(autostart, splashRunning bool) string {
+	if autostart {
+		return ""
+	}
+	if splashRunning {
+		return "splash"
+	}
+	return "done"
 }
 
 // askStopServerForQuit 退出前的「是否保留后台服务」询问（托盘「退出」与 macOS 真实退出共用）。

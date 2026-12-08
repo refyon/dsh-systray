@@ -109,3 +109,24 @@ func TestResetFlowSplashOwnsViewWhenNoOuterFlow(t *testing.T) {
 		t.Fatal("自建视图收尾后进度流程应结束")
 	}
 }
+
+// TestDomReadySplashAction 页面就绪时补发的启动事件：引导已结束要补「收尾」，否则窗口停在
+// 「正在准备运行环境…」（2026-12-08 现场：服务已在运行时引导瞬间完成，splash:done 早于前端
+// 监听器注册而丢失）；引导仍在跑才重新拉起进度视图；开机自启什么都不发。
+func TestDomReadySplashAction(t *testing.T) {
+	cases := []struct {
+		autostart bool
+		running   bool
+		want      string
+	}{
+		{false, true, "splash"},
+		{false, false, "done"},
+		{true, true, ""},
+		{true, false, ""},
+	}
+	for _, c := range cases {
+		if got := domReadySplashAction(c.autostart, c.running); got != c.want {
+			t.Fatalf("autostart=%v running=%v：got %q want %q", c.autostart, c.running, got, c.want)
+		}
+	}
+}
