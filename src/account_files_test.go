@@ -2525,7 +2525,7 @@ func (r *stubPathOnlyRemote) Download(_ context.Context, _, _ string) ([]byte, e
 
 // TestFileSyncDownloadActionPrefersBlobBySHA 远端动作自带 sha 时必须按 sha 直取：
 // 按路径反查要走一次全量 op-log 读取，一个条目几百个文件时会把整轮应用拖到超时
-//（2026-12-08 现场：658 个日志段 × 295 个文件 → 每轮都报 context deadline exceeded）。
+// （2026-12-08 现场：658 个日志段 × 295 个文件 → 每轮都报 context deadline exceeded）。
 func TestFileSyncDownloadActionPrefersBlobBySHA(t *testing.T) {
 	ctx := context.Background()
 	v2 := &stubBlobRemote{}
@@ -2606,4 +2606,70 @@ func (r *stubChunkedRemote) DownloadChunks(_ context.Context, sha string, chunks
 func (r *stubChunkedRemote) DownloadBlob(_ context.Context, sha string) ([]byte, error) {
 	r.blobCalls++
 	return []byte("blob:" + sha), nil
+}
+
+func TestFileSyncRepairUnknownFromRemote(t *testing.T) {
+	setupFileSyncTest(t)
+	fileSyncMu.Lock()
+	defer fileSyncMu.Unlock()
+	fileSyncCur.Entries = []fileSyncEntry{{
+		ID: "e1", Name: "n", Kind: "dir", SourcePath: "x",
+		Files: map[string]fileSyncLocalFile{
+			"same.txt": {Sha256: "aa", Size: 3},
+			"diff.txt": {Sha256: "bb", Size: 4},
+			"done.txt": {Sha256: "cc", SyncedSha: "cc", Size: 5},
+		},
+	}}
+	n := fileSyncRepairUnknownLocked([]fileSyncRemoteFile{
+		{EntryID: "e1", RelPath: "same.txt", Sha256: "aa", Size: 3, Rev: 7},
+		{EntryID: "e1", RelPath: "diff.txt", Sha256: "dd", Size: 4, Rev: 8},
+	})
+	if n != 1 {
+		t.Fatalf("应修复 1 个文件，实际 %d", n)
+	}
+	same := fileSyncCur.Entries[0].Files["same.txt"]
+	if same.SyncedSha != "aa" || same.SyncedSize != 3 || same.Rev != 7 {
+		t.Fatalf("同摘要文件应记为已同步: %+v", same)
+	}
+	if got := fileSyncCur.Entries[0].Files["diff.txt"]; got.SyncedSha != "" {
+		t.Fatalf("摘要不同的文件不应记为已同步: %+v", got)
+	}
+	if got := fileSyncCur.Entries[0].Files["done.txt"]; got.SyncedSha != "cc" {
+		t.Fatalf("已同步文件不应被改动: %+v", got)
+	}
+}
+
+func TestFileSyncUploadSkipsUnknownUntilReconciled(t *testing.T) {
+	setupFileSyncTest(t)
+	fileSyncMu.Lock()
+	defer fileSyncMu.Unlock()
+	fileSyncCur.Entries = []fileSyncEntry{{
+		ID: "e1", Name: "n", Kind: "dir", SourcePath: "/tmp/x",
+		Files: map[string]fileSyncLocalFile{
+			"known.txt":   {Sha256: "aa", SyncedSha: "zz"},
+			"unknown.txt": {Sha256: "bb"},
+		},
+	}}
+	q := fileQuota{Limit: 1 << 20}
+	tasks, _ := fileSyncBuildUploadTasksLocked(&q, true)
+	if len(tasks) != 1 || tasks[0].rel != "known.txt" {
+		t.Fatalf("前置上传只应包含已知改动文件: %+v", tasks)
+	}
+	deferred := fileSyncDeferredUploadTasksLocked([]fileSyncAction{
+		{Kind: "upload", EntryID: "e1", RelPath: "unknown.txt", Sha256: "bb"},
+		{Kind: "upload", EntryID: "e1", RelPath: "known.txt", Sha256: "aa"},
+		{Kind: "download", EntryID: "e1", RelPath: "unknown.txt", Sha256: "cc"},
+	}, map[string]bool{"e1": true})
+	if len(deferred) != 1 || deferred[0].rel != "unknown.txt" {
+		t.Fatalf("补传只应包含对账判定 upload 的无标记文件: %+v", deferred)
+	}
+	// 远端还没有这个条目（本机新建）：无标记文件也要补传，否则新条目的文件永远传不上去
+	fileSyncCur.Entries = append(fileSyncCur.Entries, fileSyncEntry{
+		ID: "e2", Name: "n2", Kind: "dir", SourcePath: "/tmp/y",
+		Files: map[string]fileSyncLocalFile{"new.txt": {Sha256: "dd"}},
+	})
+	deferred = fileSyncDeferredUploadTasksLocked(nil, map[string]bool{"e1": true})
+	if len(deferred) != 1 || deferred[0].entryID != "e2" || deferred[0].rel != "new.txt" {
+		t.Fatalf("本机新建条目应补传无标记文件: %+v", deferred)
+	}
 }

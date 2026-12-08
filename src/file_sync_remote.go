@@ -150,6 +150,15 @@ func (r *v2FileRemote) Sync(ctx context.Context, req fileSyncRequest) (fileSyncR
 			Size: a.Size, Sha256: a.SHA256, Mtime: a.MTime, Rev: a.Rev, Chunks: a.Chunks,
 		})
 	}
+	for _, f := range snap.Files {
+		if f.Deleted || f.SHA256 == "" {
+			continue
+		}
+		resp.Files = append(resp.Files, fileSyncRemoteFile{
+			EntryID: f.EntryID, RelPath: f.RelPath, Sha256: f.SHA256,
+			Size: f.Size, Mtime: f.MTime, Rev: f.UpdatedAt,
+		})
+	}
 	return resp, nil
 }
 

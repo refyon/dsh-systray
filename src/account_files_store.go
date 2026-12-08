@@ -92,6 +92,19 @@ type fileSyncResponse struct {
 	Entries []fileSyncRemoteEntry `json:"entries"`
 	Actions []fileSyncAction      `json:"actions"`
 	Quota   fileQuota             `json:"quota"`
+	// Files 远端文件摘要：用于把「本机有内容、但没有同步标记」的文件按远端摘要记为已同步，
+	// 避免把服务器上已有的文件再传一遍（旧后端不提供，留空即跳过自愈）。
+	Files []fileSyncRemoteFile `json:"files,omitempty"`
+}
+
+// fileSyncRemoteFile 远端一个文件的摘要与版本。
+type fileSyncRemoteFile struct {
+	EntryID string `json:"entryId"`
+	RelPath string `json:"relPath"`
+	Sha256  string `json:"sha256"`
+	Size    int64  `json:"size"`
+	Mtime   int64  `json:"mtime"`
+	Rev     int64  `json:"rev"`
 }
 
 // fileUploadResponse 上传响应（含最新容量）。

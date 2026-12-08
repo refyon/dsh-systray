@@ -663,7 +663,7 @@ func fileSyncMarkInFlight(entryID, rel string, on bool) {
 //     ——否则一个超大文件会让整份清单永远同步不了；
 //   - **账号剩余空间不够**（`projected > Limit`）：本轮到此为止，一个文件都不上传（返回空任务表），
 //     等用户清理空间后再同步；已标记的文件参与「容量不足」计数。
-func fileSyncBuildUploadTasksLocked(q *fileQuota) ([]fileSyncUploadTask, int) {
+func fileSyncBuildUploadTasksLocked(q *fileQuota, skipUnknown bool) ([]fileSyncUploadTask, int) {
 	tasks := make([]fileSyncUploadTask, 0, 16)
 	blocked := 0
 	full := false
@@ -679,8 +679,8 @@ func fileSyncBuildUploadTasksLocked(q *fileQuota) ([]fileSyncUploadTask, int) {
 		sort.Strings(rels)
 		for _, rel := range rels {
 			m := e.Files[rel]
-			if m.Sha256 == "" || m.Sha256 == m.SyncedSha {
-				continue // 读不到内容，或已同步
+			if m.Sha256 == "" || m.Sha256 == m.SyncedSha || (skipUnknown && m.SyncedSha == "") {
+				continue // 读不到内容、已同步；无同步标记的留到对账后按远端摘要决定（避免重复上传）
 			}
 			if m.Size > q.Limit {
 				m.Blocked, m.Error = true, T("可用容量不足")
@@ -710,6 +710,90 @@ func fileSyncBuildUploadTasksLocked(q *fileQuota) ([]fileSyncUploadTask, int) {
 		return nil, blocked // 账号已满：本轮一个文件都不上传
 	}
 	return tasks, blocked
+}
+
+// fileSyncRemoteHasFileHashes 远端是否在对账响应里带回文件摘要（v2 空间提供；旧 Cloudflare
+// 客户端不提供）。有摘要才敢把「无同步标记」的本机文件推迟到对账后处理，否则会漏传本机新文件。
+func fileSyncRemoteHasFileHashes(remote fileSyncRemote) bool {
+	_, ok := remote.(*v2FileRemote)
+	return ok
+}
+
+// fileSyncRepairUnknownLocked 对账自愈：本机有内容、但没有同步标记的文件，若远端已有相同摘要，
+// 直接记为已同步（不重传）。调用方须持有 fileSyncMu。返回修复数量。
+func fileSyncRepairUnknownLocked(files []fileSyncRemoteFile) int {
+	if len(files) == 0 {
+		return 0
+	}
+	idx := make(map[string]fileSyncRemoteFile, len(files))
+	for _, f := range files {
+		if f.Sha256 != "" && f.RelPath != "" {
+			idx[fileSyncTaskKey(f.EntryID, f.RelPath)] = f
+		}
+	}
+	repaired := 0
+	for i := range fileSyncCur.Entries {
+		for rel, m := range fileSyncCur.Entries[i].Files {
+			if m.SyncedSha != "" || m.Sha256 == "" {
+				continue
+			}
+			rf, ok := idx[fileSyncTaskKey(fileSyncCur.Entries[i].ID, rel)]
+			if !ok || rf.Sha256 != m.Sha256 {
+				continue
+			}
+			m.SyncedSha, m.SyncedSize, m.Rev = rf.Sha256, m.Size, rf.Rev
+			m.Error, m.Blocked = "", false
+			fileSyncCur.Entries[i].Files[rel] = m
+			repaired++
+		}
+	}
+	return repaired
+}
+
+// fileSyncDeferredUploadTasksLocked 对账后的补传：未在前置阶段上传的「无同步标记」文件里，
+// 只补两类——对账计划判定为 upload 的（远端已有该条目、本机内容更新/新增），以及远端还没有该
+// 条目的（本机新建条目，远端还没登记）。远端较新的文件按 download 应用，不在这里上传。
+// 调用方须持有 fileSyncMu。
+func fileSyncDeferredUploadTasksLocked(actions []fileSyncAction, remoteIDs map[string]bool) []fileSyncUploadTask {
+	removeEntry := map[string]bool{}
+	planUpload := map[string]bool{}
+	for _, a := range actions {
+		switch a.Kind {
+		case "remove_entry":
+			removeEntry[a.EntryID] = true
+		case "upload":
+			if a.RelPath != "" {
+				planUpload[fileSyncTaskKey(a.EntryID, a.RelPath)] = true
+			}
+		}
+	}
+	var tasks []fileSyncUploadTask
+	for i := range fileSyncCur.Entries {
+		e := &fileSyncCur.Entries[i]
+		if removeEntry[e.ID] {
+			continue
+		}
+		rels := make([]string, 0, len(e.Files))
+		for rel := range e.Files {
+			rels = append(rels, rel)
+		}
+		sort.Strings(rels)
+		for _, rel := range rels {
+			m := e.Files[rel]
+			if m.Sha256 == "" || m.SyncedSha != "" {
+				continue // 已同步，或读不到内容
+			}
+			if remoteIDs[e.ID] && !planUpload[fileSyncTaskKey(e.ID, rel)] {
+				continue // 远端已有该条目：只传计划判定为 upload 的文件
+			}
+			tasks = append(tasks, fileSyncUploadTask{
+				entryID: e.ID, entryName: e.Name, rel: rel,
+				path: fileSyncEntryLocalPath(*e, rel),
+				sha:  m.Sha256, size: m.Size, mtime: m.Mtime, syncedSize: m.SyncedSize,
+			})
+		}
+	}
+	return tasks
 }
 
 // fileSyncSortedEntryIndexesLocked 条目下标按名称排序（上传顺序稳定，便于阅读日志）。
@@ -1072,9 +1156,11 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 	_ = saveFileSyncStateLocked(fileSyncCur)
 
 	// 收集本轮待上传文件（锁内构建，锁外并发执行——上传期间不长时间持锁，界面才能实时刷新）
+	// 只有 v2 空间会在对账响应里带回文件摘要；旧后端保持原行为（本机改动一律先传）。
+	hasFileHashes := fileSyncRemoteHasFileHashes(remote)
 	fileSyncProg = fileSyncProgress{InFlight: map[string]bool{}, FileSpeeds: map[string]int64{}, Canceled: map[string]bool{}}
 	fileSyncProgLastAt, fileSyncProgLastBytes, fileSyncErrLogCount = time.Time{}, 0, 0
-	tasks, preBlocked := fileSyncBuildUploadTasksLocked(&q)
+	tasks, preBlocked := fileSyncBuildUploadTasksLocked(&q, hasFileHashes)
 	res.Blocked = preBlocked
 	fileSyncProg.Active = len(tasks) > 0
 	fileSyncProg.Total = len(tasks)
@@ -1135,9 +1221,41 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 	fileSyncCur.LastError = ""
 	fileSyncLastCheck = fileSyncCur.LastSyncedAt
 	res.Pending = len(apply)
+	var deferred []fileSyncUploadTask
+	if hasFileHashes {
+		if n := fileSyncRepairUnknownLocked(resp.Files); n > 0 {
+			log.Printf("[files] 对账自愈：%d 个本机文件按远端摘要记为已同步", n)
+		}
+		deferred = fileSyncDeferredUploadTasksLocked(resp.Actions, remoteIDs)
+	}
 	fileSyncCur.rememberBackendFilesLocked()
 	_ = saveFileSyncStateLocked(fileSyncCur)
 	fileSyncMu.Unlock()
+
+	// 对账后才敢确定哪些「无同步标记」的本机文件确实需要上传（新文件）：补传与前置上传同款并发。
+	if len(deferred) > 0 {
+		fileSyncMu.Lock()
+		fileSyncProg.Active = true
+		fileSyncProg.Done, fileSyncProg.Total, fileSyncProg.Bytes = 0, len(deferred), 0
+		fileSyncProgLastAt, fileSyncProgLastBytes = time.Time{}, 0
+		fileSyncMu.Unlock()
+		var quotaStop2 int32
+		for o := range fileSyncRunUploads(ctx, remote, deferred, &quotaStop2) {
+			fileSyncMu.Lock()
+			fileSyncApplyUploadOutcomeLocked(&res, &q, o)
+			if o.blocked {
+				atomic.StoreInt32(&quotaStop2, 1)
+			}
+			fileSyncMu.Unlock()
+		}
+		fileSyncMu.Lock()
+		fileSyncProg.Active = false
+		fileSyncProg.InFlight = map[string]bool{}
+		fileSyncMu.Unlock()
+		if atomic.LoadInt32(&quotaStop2) == 1 {
+			log.Printf("[files] 容量不足：已中止补传（清理空间后重新同步）")
+		}
+	}
 
 	// 残留条目清理与容量刷新也是网络调用，放锁外（否则会卡住界面上的「移动」等操作）
 	for _, id := range orphans {
