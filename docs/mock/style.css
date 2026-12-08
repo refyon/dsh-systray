@@ -21,6 +21,8 @@
   --danger: #dc2626;
   --warn: #f59e0b;
   --ok: #16a34a;
+  --folder-icon: #f5c044;
+  --folder-icon-deep: #e39a2d;
   --focus: #3b82f6;
 
   /* Typography */
@@ -826,6 +828,9 @@ input { font-family: inherit; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.files-ico { width: 1.16em; height: 1.16em; margin-right: .12em; vertical-align: -.18em; }
+.files-ico-back { fill: var(--folder-icon-deep); }
+.files-ico-front { fill: var(--folder-icon); }
 /* 小字行：左侧「大小 · 文件数 · 修改时间」永不省略，右侧本机路径占满剩余宽度、超出末尾省略 */
 .files-meta {
   display: flex;

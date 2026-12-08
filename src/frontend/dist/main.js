@@ -3789,6 +3789,13 @@ function filesMetaHtml(o) {
   return `<div class="files-meta"><span class="files-meta-text">${esc(meta.join(" · "))}</span>${path}</div>`;
 }
 
+/** 目录行图标：矢量黄色文件夹（Windows/macOS 共用同一枚，避免系统 emoji 配色不一致）。 */
+const FILES_DIR_ICON =
+  '<svg class="files-ico" viewBox="0 0 20 20" aria-hidden="true" focusable="false">' +
+  '<path class="files-ico-back" d="M1.8 5.4c0-.9.7-1.6 1.6-1.6h4c.4 0 .8.2 1.1.5l1.4 1.9h6.7c.9 0 1.6.7 1.6 1.6v8.3c0 .9-.7 1.6-1.6 1.6H3.4c-.9 0-1.6-.7-1.6-1.6z"/>' +
+  '<path class="files-ico-front" d="M1.8 8.1h16.4v7.2c0 .9-.7 1.6-1.6 1.6H3.4c-.9 0-1.6-.7-1.6-1.6z"/>' +
+  "</svg>";
+
 /** filesRowHtml 一个文件/文件夹行（导航式列表中的一行）。
  *  行本身带 data-row-* 供双击（进入文件夹/打开文件）与面包屑定位使用。 */
 function filesRowHtml(o) {
@@ -3809,7 +3816,7 @@ function filesRowHtml(o) {
   return (
     `<div class="files-row" data-row="${o.isDir ? "dir" : "file"}" ` +
     `data-entry="${esc(o.entryId)}" data-rel="${esc(o.rel)}" data-status="${esc(o.status || "")}">` +
-    `<div class="files-main"><div class="files-name">${o.isDir ? "📁" : "📄"} ${esc(o.name)}</div>` +
+    `<div class="files-main"><div class="files-name">${o.isDir ? FILES_DIR_ICON : "📄"} ${esc(o.name)}</div>` +
     filesMetaHtml(o) + err + `</div>` +
     (view.text ? `<span class="files-badge ${view.cls}">${view.text}</span>` : "") +
     `<div class="files-actions">${actions.join("")}</div></div>`
@@ -3846,7 +3853,7 @@ function filesEntryHtml(e) {
   return (
     `<div class="files-row" data-row="${isDir ? "dir" : "file"}" ` +
     `data-entry="${esc(e.id)}" data-rel="" data-status="${esc(e.status || "")}">` +
-    `<div class="files-main"><div class="files-name">${isDir ? "📁" : "📄"} ${esc(e.name)}</div>` +
+    `<div class="files-main"><div class="files-name">${isDir ? FILES_DIR_ICON : "📄"} ${esc(e.name)}</div>` +
     filesMetaHtml({
       size: e.size, isDir, count: (e.files || []).length, mtime: e.mtime, localPath: e.path,
     }) + err + adoptHint + `</div>` +
