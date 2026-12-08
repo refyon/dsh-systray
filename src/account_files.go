@@ -931,11 +931,15 @@ func fileSyncFilterActionsLocked(actions []fileSyncAction, remoteIDs map[string]
 	return out, skipped, orphans
 }
 
-// fileSyncSpacePruneInterval 回收旧版本的节奏：空间变化慢，不必每轮同步都列一遍远端对象。
-const fileSyncSpacePruneInterval = 6 * time.Hour
+// fileSyncSpacePruneInterval 回收旧版本的节奏：一次全量 List 很便宜，但没必要每轮同步都做。
+const fileSyncSpacePruneInterval = 15 * time.Minute
 
 // fileSyncBlobMinAge 旧版本的保护期：刚上传、op 还没写出的对象不能删（见 cloudsync.Space.PruneBlobs）。
-const fileSyncBlobMinAge = 24 * time.Hour
+//
+// 取 15 分钟而不是几小时：上传→写 op 只有秒级窗口，保护期只需覆盖「慢速上传 + 时钟偏差」；
+// 设大了会把高频改写的大文件（如 1.8 MB 的 MEMORY.md 每改一次就一个新 blob）全留在保护期里，
+// 空间照样顶到几十 MB（2026-12-08 现场：24h 保护期下 34 个版本全部跳过，只回收了 7 MB）。
+const fileSyncBlobMinAge = 15 * time.Minute
 
 // fileSyncPruneSpaceBlobs 统计同步空间占用并回收旧版本（仅 v2 内容寻址后端；节流）。
 //
@@ -957,16 +961,13 @@ func fileSyncPruneSpaceBlobs(ctx context.Context, remote fileSyncRemote) {
 	usage, err := pruner.PruneBlobs(ctx, fileSyncBlobMinAge)
 	fileSyncMu.Lock()
 	defer fileSyncMu.Unlock()
-	// 失败也记时间：否则每轮同步都会重试并把日志刷满（6 小时后再试）
+	// 失败也记时间：否则每轮同步都会重试并把日志刷满（下一轮间隔后再试）
 	fileSyncCur.SpaceCheckedAt = time.Now().Unix()
+	_ = saveFileSyncStateLocked(fileSyncCur)
 	if err != nil {
-		_ = saveFileSyncStateLocked(fileSyncCur)
-		log.Printf("[files] 同步空间统计/回收旧版本失败（%s 后重试）: %v", fileSyncSpacePruneInterval, err)
+		log.Printf("[files] 回收同步空间旧版本失败（%s 后重试）: %v", fileSyncSpacePruneInterval, err)
 		return
 	}
-	fileSyncCur.SpaceUsed = usage.LiveBytes
-	fileSyncCur.SpaceObjects = usage.Objects
-	_ = saveFileSyncStateLocked(fileSyncCur)
 	if usage.Removed > 0 {
 		logUI("已回收同步空间的旧版本", fmt.Sprintf("%d 个（%.1f MB），现存 %d 个对象", usage.Removed, float64(usage.FreedBytes)/(1<<20), usage.Objects))
 	}

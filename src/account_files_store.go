@@ -169,10 +169,7 @@ type fileSyncState struct {
 	// 远端改动直接落地后的小字提示：什么时候、应用了多少项（用户要求保留可见痕迹）
 	RemoteAppliedAt    int64 `json:"remoteAppliedAt,omitempty"`
 	RemoteAppliedCount int   `json:"remoteAppliedCount,omitempty"`
-	// 同步空间自身的占用（v2 内容寻址空间）：与「整盘配额」不是一回事，界面据此分开显示。
-	// SpaceCheckedAt 是最近一次统计（顺带回收旧版本）的时间，0 = 还没统计过。
-	SpaceUsed      int64 `json:"spaceUsed,omitempty"`
-	SpaceObjects   int   `json:"spaceObjects,omitempty"`
+	// SpaceCheckedAt 是最近一次回收旧版本的时间（0 = 还没跑过）；失败也记时间以节流。
 	SpaceCheckedAt int64 `json:"spaceCheckedAt,omitempty"`
 	// RemovedEntries 本机「移除」过的条目（entryId → 移除时间 Unix 秒）：服务端那次删除失败时，
 	// 靠它区分「用户真的移除了（可安全清理服务端残留）」与「本机清单丢了（必须建回来）」
@@ -270,9 +267,6 @@ type FileSyncStatusInfo struct {
 	// 远端改动自动落地的小字提示：时间 + 项数（0 = 从未）
 	RemoteAppliedAt    int64 `json:"remoteAppliedAt"`
 	RemoteAppliedCount int   `json:"remoteAppliedCount"`
-	// 同步空间占用（v2 空间自身，不含网盘里的其它文件）：0 = 尚未统计
-	SpaceUsed    int64 `json:"spaceUsed"`
-	SpaceObjects int   `json:"spaceObjects"`
 }
 
 // ==================== 路径与持久化 ====================
@@ -514,8 +508,6 @@ func fileSyncSnapshotLocked() FileSyncStatusInfo {
 		UploadSpeedBps:     fileSyncProg.SpeedBps,
 		RemoteAppliedAt:    fileSyncCur.RemoteAppliedAt,
 		RemoteAppliedCount: fileSyncCur.RemoteAppliedCount,
-		SpaceUsed:          fileSyncCur.SpaceUsed,
-		SpaceObjects:       fileSyncCur.SpaceObjects,
 	}
 	out.LoggedIn = fileSyncActive()
 	offline := !out.LoggedIn
@@ -527,7 +519,6 @@ func fileSyncSnapshotLocked() FileSyncStatusInfo {
 		out.PendingCount, out.PendingFiles = 0, nil
 		out.Uploading, out.UploadDone, out.UploadTotal, out.UploadBytes, out.UploadSpeedBps = false, 0, 0, 0, 0
 		out.RemoteAppliedAt, out.RemoteAppliedCount = 0, 0
-		out.SpaceUsed, out.SpaceObjects = 0, 0
 	} else if syncV2StartupPending.Load() {
 		// 启动恢复/首次对账完成前，即使磁盘上有旧的 lastSyncedAt，也显示同步中。
 		out.Syncing = true
