@@ -798,6 +798,7 @@ func fileSyncApplyUploadOutcomeLocked(res *fileSyncResult, q *fileQuota, o fileS
 			m.SyncedSha, m.SyncedSize, m.Rev = o.task.sha, o.task.size, o.rev
 			m.Error, m.Blocked = "", false
 			res.Uploaded++
+			res.UploadedBytes += o.task.size
 			size = o.task.size
 			if o.elapsed > 0 {
 				// Windows 计时器粒度下，毫秒级上传的 elapsed 可能为 0：该文件本轮不记速度（显示时省略）
@@ -827,6 +828,9 @@ type fileSyncResult struct {
 	Blocked  int
 	// Applied 本轮自动落地的远端改动项数（用户要求：远端改动直接更新到本地，不再等点击）
 	Applied int
+	// 本轮搬运的字节数（诊断用：请求数 × RTT 才是主要成本，字节数用于对照）
+	UploadedBytes   int64
+	DownloadedBytes int64
 }
 
 // fileSyncBuildRequestLocked 组装对账请求（调用方须持有 fileSyncMu）。
@@ -936,7 +940,8 @@ func fileSyncFilterActionsLocked(actions []fileSyncAction, remoteIDs map[string]
 }
 
 // fileSyncSpacePruneInterval 回收旧版本的节奏：一次全量 List 很便宜，但没必要每轮同步都做。
-const fileSyncSpacePruneInterval = 15 * time.Minute
+// 1 小时一次：blob 数量与活跃文件数同量级（几千个 = 十几页），频繁列举只是白花请求。
+const fileSyncSpacePruneInterval = time.Hour
 
 // fileSyncBlobMinAge 旧版本的保护期：刚上传、op 还没写出的对象不能删（见 cloudsync.Space.PruneBlobs）。
 //
@@ -984,6 +989,8 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 		return res, errors.New(T("正在同步，请稍候再试"))
 	}
 	defer endFileSync()
+	roundStart := time.Now()
+	cloudsync.ResetHTTPStats() // 每轮重置出网计数，结束时打印「请求数 × RTT」便于验收优化效果
 	startupEpoch := syncV2StartupEpoch.Load()
 	defer func() {
 		if syncV2StartupEpoch.Load() == startupEpoch {
@@ -1129,6 +1136,7 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 			_ = saveFileSyncStateLocked(fileSyncCur)
 			fileSyncMu.Unlock()
 			res.Applied = ar.Applied
+			res.DownloadedBytes += ar.DownloadedBytes
 			logUI("已应用远端改动", fmt.Sprintf("%d 项（文件 %d、条目 %d）", ar.Applied, ar.Files, ar.Entries))
 		}
 		if ar.Failed > 0 {
@@ -1138,6 +1146,13 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 		fileSyncMu.Lock()
 		res.Pending = len(fileSyncCur.PendingApply)
 		fileSyncMu.Unlock()
+	}
+	// 慢轮次才打印：正常增量轮次几百毫秒就结束，逐轮打印只是噪音。
+	if elapsed := time.Since(roundStart); elapsed >= 10*time.Second {
+		st := cloudsync.ReadHTTPStats()
+		log.Printf("[files] 本轮用时 %.1fs：上传 %d 个（%.1f MB）、应用 %d 项（下载 %.1f MB）、远端请求 %d 次（均 %d ms）",
+			elapsed.Seconds(), res.Uploaded, float64(res.UploadedBytes)/(1<<20),
+			res.Applied, float64(res.DownloadedBytes)/(1<<20), st.Requests, st.AvgRTT.Milliseconds())
 	}
 	return res, nil
 }
@@ -1154,6 +1169,8 @@ type fileSyncApplyResult struct {
 	Errors  []string
 	Files   int // 文件级：下载 / 删除文件
 	Entries int // 条目级：新建 / 改名 / 移除条目
+	// DownloadedBytes 本轮真正落盘的文件字节数（诊断用）
+	DownloadedBytes int64
 }
 
 // fileSyncLocalEntry 返回本机条目副本。
@@ -1227,6 +1244,9 @@ func fileSyncApplyAll(ctx context.Context, remote fileSyncRemote) (fileSyncApply
 			res.Files++
 		} else {
 			res.Entries++
+		}
+		if a.Kind == "download" {
+			res.DownloadedBytes += a.Size
 		}
 	}
 

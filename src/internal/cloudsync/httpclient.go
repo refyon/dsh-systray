@@ -24,5 +24,5 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 	tr.IdleConnTimeout = 90 * time.Second
 	tr.TLSHandshakeTimeout = 15 * time.Second
 	tr.ForceAttemptHTTP2 = true
-	return &http.Client{Timeout: timeout, Transport: tr}
+	return &http.Client{Timeout: timeout, Transport: countingTransport{base: tr}}
 }

@@ -301,7 +301,7 @@ func (c *countingStore) Get(ctx context.Context, path string) (io.ReadCloser, er
 
 // TestSpaceLoadOpsUsesDiskCache 日志段缓存要落盘：新建 Space（模拟重启托盘/刷新令牌）后直接复用，
 // 只做一次目录列举。没有这份缓存时，几百个段要逐个 GET，国内网络下首轮同步要几分钟
-//（2026-12-08 现场：665 段 → 启动到同步完成 7 分钟）。
+// （2026-12-08 现场：665 段 → 启动到同步完成 7 分钟）。
 func TestSpaceLoadOpsUsesDiskCache(t *testing.T) {
 	_, store := newTestProvider(t)
 	sp := newTestSpace(t, store, "dev-a", 1000)
@@ -342,5 +342,64 @@ func TestSpaceLoadOpsUsesDiskCache(t *testing.T) {
 	}
 	if cs.gets != 1 {
 		t.Fatalf("只应拉取新增段，实际 GET %d 次", cs.gets)
+	}
+}
+
+// statCountingStore 记录 Stat 调用的路径（验证 PutBlobFresh 不再做去重探测）。
+type statCountingStore struct {
+	ObjectStore
+	paths []string
+}
+
+func (s *statCountingStore) Stat(ctx context.Context, path string) (ObjectInfo, error) {
+	s.paths = append(s.paths, path)
+	return s.ObjectStore.Stat(ctx, path)
+}
+
+func countBlobStats(paths []string) int {
+	n := 0
+	for _, p := range paths {
+		if strings.Contains(p, "/blobs/") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSpacePutBlobFreshSkipsStat 内容确定是新的时不该再花一个 RTT 去 Stat：
+// 国内到 graph.microsoft.com 约 2s/请求，这是每文件 1/3 的请求开销。
+func TestSpacePutBlobFreshSkipsStat(t *testing.T) {
+	_, store := newTestProvider(t)
+	cs := &statCountingStore{ObjectStore: store}
+	sp, err := NewSpace(cs, "dev-a", fixedClock("dev-a", 1000))
+	if err != nil {
+		t.Fatalf("NewSpace: %v", err)
+	}
+	ctx := context.Background()
+	if err := sp.Ensure(ctx); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+
+	cs.paths = nil
+	data := []byte(strings.Repeat("fresh payload ", 100))
+	if _, err := sp.PutBlob(ctx, data); err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	if got := countBlobStats(cs.paths); got != 1 {
+		t.Fatalf("PutBlob 应探测一次对象是否存在，实际 %d 次", got)
+	}
+
+	cs.paths = nil
+	fresh := append(append([]byte(nil), data...), 'x')
+	hash, err := sp.PutBlobFresh(ctx, fresh)
+	if err != nil {
+		t.Fatalf("PutBlobFresh: %v", err)
+	}
+	if got := countBlobStats(cs.paths); got != 0 {
+		t.Fatalf("PutBlobFresh 不应做 Stat，实际 %d 次", got)
+	}
+	got, err := sp.GetBlob(ctx, hash)
+	if err != nil || !bytes.Equal(got, fresh) {
+		t.Fatalf("按摘要应能读回：%v", err)
 	}
 }

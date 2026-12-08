@@ -95,3 +95,17 @@ func TestSpaceBlobCompressedStoredAndVerified(t *testing.T) {
 		t.Fatalf("老对象应能读回：%v", err)
 	}
 }
+
+// TestBlobCodecSkipsMediaHeaders 已是压缩/媒体格式的内容不再 gzip：压不动，还白吃 CPU 与内存。
+func TestBlobCodecSkipsMediaHeaders(t *testing.T) {
+	// PNG 头 + 高重复内容（若仍走压缩会明显变小，借此确认是按文件头跳过的）
+	data := append([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, bytes.Repeat([]byte("pngpayload"), 500)...)
+	if enc := encodeBlob(data); bytes.HasPrefix(enc, []byte(blobGzipMagic)) {
+		t.Fatalf("PNG 内容不应压缩（%d → %d）", len(data), len(enc))
+	}
+	// 同样的内容换成文本头则应该压缩
+	text := append([]byte("plain text payload "), bytes.Repeat([]byte("pngpayload"), 500)...)
+	if enc := encodeBlob(text); !bytes.HasPrefix(enc, []byte(blobGzipMagic)) {
+		t.Fatalf("文本内容应压缩")
+	}
+}

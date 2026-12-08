@@ -156,7 +156,7 @@ func (r *v2FileRemote) Upload(ctx context.Context, entryID, relPath string, data
 	if err != nil {
 		return fileUploadResponse{}, fileSyncV2Error(err)
 	}
-	hash, err := space.PutBlob(ctx, data)
+	hash, err := space.PutBlobFresh(ctx, data)
 	if err != nil {
 		return fileUploadResponse{}, fileSyncV2Error(err)
 	}

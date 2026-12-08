@@ -57,8 +57,8 @@ type Space struct {
 	opMu     sync.Mutex
 	opCache  map[string]cachedOps
 	// cachePath 操作日志的本地持久缓存（空 = 只缓存到进程内存）。
-	cachePath    string
-	cacheTried   bool
+	cachePath  string
+	cacheTried bool
 }
 
 type cachedOps struct {
@@ -344,13 +344,28 @@ func (s *Space) newOpID(h HLC) string {
 }
 
 func (s *Space) PutBlob(ctx context.Context, data []byte) (string, error) {
+	return s.putBlob(ctx, data, true)
+}
+
+// PutBlobFresh 与 PutBlob 相同，但跳过「先 Stat 判断对象已存在」。
+//
+// 用于「本地内容与已同步摘要不同」的上传：远端几乎不可能已有这份内容，Stat 通常注定 404，
+// 却要花掉一个完整 RTT——在国内到 graph.microsoft.com 约 2s/请求的链路上，这是每文件 1/3 的
+// 请求开销。极端情况下内容其实已存在（文件被改回旧版本），盲写也只是用同样的字节覆盖同一路径。
+func (s *Space) PutBlobFresh(ctx context.Context, data []byte) (string, error) {
+	return s.putBlob(ctx, data, false)
+}
+
+func (s *Space) putBlob(ctx context.Context, data []byte, checkExisting bool) (string, error) {
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 	objPath := s.path("blobs", hash)
-	if _, err := s.store.Stat(ctx, objPath); err == nil {
-		return hash, nil
-	} else if !isNotFound(err) {
-		return "", err
+	if checkExisting {
+		if _, err := s.store.Stat(ctx, objPath); err == nil {
+			return hash, nil
+		} else if !isNotFound(err) {
+			return "", err
+		}
 	}
 	// 落盘前压缩（见 blobcodec.go）：摘要按明文算，内容不变时对象仍复用。
 	encoded := encodeBlob(data)
@@ -368,7 +383,7 @@ func (s *Space) GetBlob(ctx context.Context, hash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	stored, err := readAllLimit(r, 64<<20)
+	stored, err := readAllLimit(r, blobMaxStoredSize)
 	if err != nil {
 		return nil, err
 	}
