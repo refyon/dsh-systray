@@ -1128,7 +1128,7 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 			logUI("已应用远端改动", fmt.Sprintf("%d 项（文件 %d、条目 %d）", ar.Applied, ar.Files, ar.Entries))
 		}
 		if ar.Failed > 0 {
-			log.Printf("[files] 远端改动有 %d 项未能应用（下轮重试）: %v", ar.Failed, ar.Errors)
+			log.Printf("[files] 远端改动有 %d 项未能应用（下轮重试）: %v", ar.Failed, fileSyncBriefErrors(ar.Errors))
 		}
 		// 剩余待应用项数（真正的「待应用」）——供日志与界面显示
 		fileSyncMu.Lock()
@@ -1302,6 +1302,30 @@ func fileSyncApplyEntryAction(a fileSyncAction) error {
 }
 
 // fileSyncApplyDownload 下载一个文件到本机（必要时先保留冲突副本）。
+// fileSyncBriefErrors 日志用的错误摘要：几百个文件的失败原因往往是同一条（如超时），逐条打印会把
+// 日志撑到几十 KB，只留前几条并标注总数。
+func fileSyncBriefErrors(errs []string) string {
+	const keep = 3
+	if len(errs) <= keep {
+		return strings.Join(errs, "；")
+	}
+	return strings.Join(errs[:keep], "；") + fmt.Sprintf(" …（共 %d 项）", len(errs))
+}
+
+// fileSyncBlobRemote 远端可选能力：按内容哈希直接下载。对账动作本身就带着 sha，走这条路可以省掉
+// 「按 entry/相对路径反查快照」的那次全量 op-log 读取（条目文件多时这是决定能不能在预算内跑完的关键）。
+type fileSyncBlobRemote interface {
+	DownloadBlob(ctx context.Context, sha256 string) ([]byte, error)
+}
+
+// fileSyncDownloadAction 取一份远端文件内容：能用 sha 直取就直取，否则回落到按路径反查。
+func fileSyncDownloadAction(ctx context.Context, remote fileSyncRemote, a fileSyncAction) ([]byte, error) {
+	if br, ok := remote.(fileSyncBlobRemote); ok && a.Sha256 != "" {
+		return br.DownloadBlob(ctx, a.Sha256)
+	}
+	return remote.Download(ctx, a.EntryID, a.RelPath)
+}
+
 func fileSyncApplyDownload(a fileSyncAction, remote fileSyncRemote, ctx context.Context) error {
 	fileSyncMu.Lock()
 	idx := fileSyncFindEntryLocked(a.EntryID)
@@ -1331,7 +1355,7 @@ func fileSyncApplyDownload(a fileSyncAction, remote fileSyncRemote, ctx context.
 			return nil
 		}
 	}
-	data, err := remote.Download(ctx, a.EntryID, a.RelPath)
+	data, err := fileSyncDownloadAction(ctx, remote, a)
 	if err != nil {
 		return err
 	}

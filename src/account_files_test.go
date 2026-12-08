@@ -2492,3 +2492,79 @@ func testFileRemote(t *testing.T, client *accountClient) fileSyncRemote {
 	}
 	return &legacyFileRemote{client: client, token: token}
 }
+
+// ---------- 下载路径：有 sha 时不得再读 op-log ----------
+
+// stubBlobRemote 支持按 sha 直取的远端（模拟 v2 后端）。
+type stubBlobRemote struct {
+	fileSyncRemote
+	blobCalls int
+	pathCalls int
+}
+
+func (r *stubBlobRemote) DownloadBlob(_ context.Context, sha string) ([]byte, error) {
+	r.blobCalls++
+	return []byte("blob:" + sha), nil
+}
+
+func (r *stubBlobRemote) Download(_ context.Context, _, _ string) ([]byte, error) {
+	r.pathCalls++
+	return []byte("path"), nil
+}
+
+// stubPathOnlyRemote 只支持按路径下载的远端（模拟旧 Cloudflare 后端）。
+type stubPathOnlyRemote struct {
+	fileSyncRemote
+	calls int
+}
+
+func (r *stubPathOnlyRemote) Download(_ context.Context, _, _ string) ([]byte, error) {
+	r.calls++
+	return []byte("path"), nil
+}
+
+// TestFileSyncDownloadActionPrefersBlobBySHA 远端动作自带 sha 时必须按 sha 直取：
+// 按路径反查要走一次全量 op-log 读取，一个条目几百个文件时会把整轮应用拖到超时
+//（2026-12-08 现场：658 个日志段 × 295 个文件 → 每轮都报 context deadline exceeded）。
+func TestFileSyncDownloadActionPrefersBlobBySHA(t *testing.T) {
+	ctx := context.Background()
+	v2 := &stubBlobRemote{}
+	data, err := fileSyncDownloadAction(ctx, v2, fileSyncAction{EntryID: "e1", RelPath: "a.txt", Sha256: "aa"})
+	if err != nil || string(data) != "blob:aa" {
+		t.Fatalf("应按 sha 直取：%q %v", data, err)
+	}
+	if v2.blobCalls != 1 || v2.pathCalls != 0 {
+		t.Fatalf("不该走按路径反查：blob=%d path=%d", v2.blobCalls, v2.pathCalls)
+	}
+
+	// 动作里没有 sha（老服务端）→ 回落按路径反查。
+	if _, err := fileSyncDownloadAction(ctx, v2, fileSyncAction{EntryID: "e1", RelPath: "a.txt"}); err != nil {
+		t.Fatalf("回落路径不应失败: %v", err)
+	}
+	if v2.pathCalls != 1 {
+		t.Fatalf("缺少 sha 时应按路径反查，path=%d", v2.pathCalls)
+	}
+
+	// 老后端没有 DownloadBlob 能力 → 仍走按路径下载。
+	legacy := &stubPathOnlyRemote{}
+	if _, err := fileSyncDownloadAction(ctx, legacy, fileSyncAction{EntryID: "e1", RelPath: "a.txt", Sha256: "aa"}); err != nil {
+		t.Fatalf("老后端下载不应失败: %v", err)
+	}
+	if legacy.calls != 1 {
+		t.Fatalf("老后端应按路径下载，calls=%d", legacy.calls)
+	}
+}
+
+// TestFileSyncBriefErrorsCapsList 失败原因只留前几条：几百个文件同时超时时逐条打印会把日志撑爆。
+func TestFileSyncBriefErrorsCapsList(t *testing.T) {
+	if got := fileSyncBriefErrors(nil); got != "" {
+		t.Fatalf("空列表应返回空串：%q", got)
+	}
+	if got := fileSyncBriefErrors([]string{"a", "b"}); got != "a；b" {
+		t.Fatalf("少量错误应原样拼接：%q", got)
+	}
+	got := fileSyncBriefErrors([]string{"a", "b", "c", "d", "e"})
+	if !strings.Contains(got, "共 5 项") || strings.Contains(got, "d") || strings.Contains(got, "e") {
+		t.Fatalf("超过 3 条时应截断并标注总数：%q", got)
+	}
+}

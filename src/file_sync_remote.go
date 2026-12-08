@@ -196,6 +196,24 @@ func (r *v2FileRemote) Download(ctx context.Context, entryID, relPath string) ([
 	return data, nil
 }
 
+// DownloadBlob 按内容哈希直接取文件内容：对账动作里已经带着 sha，不必为了反查哈希再读一遍 op-log。
+//
+// 为什么必须走这条路：v2 的 Download 每次都要 LoadOps（列出并读取所有设备的日志段）。一个条目有
+// 几百个文件时，一次「应用远端改动」就是几百次全量日志列举，几分钟内就耗尽预算，表现为
+// 「远端改动有 N 项未能应用：… context deadline exceeded」并且每轮重复（2026-12-08 现场：
+// 658 个日志段 × 295 个文件）。
+func (r *v2FileRemote) DownloadBlob(ctx context.Context, sha string) ([]byte, error) {
+	space, err := r.mgr.Space(ctx)
+	if err != nil {
+		return nil, fileSyncV2Error(err)
+	}
+	data, err := space.GetBlob(ctx, sha)
+	if err != nil {
+		return nil, fileSyncV2Error(err)
+	}
+	return data, nil
+}
+
 func (r *v2FileRemote) DeleteObject(ctx context.Context, entryID, relPath string) (fileQuota, error) {
 	space, err := r.mgr.Space(ctx)
 	if err != nil {
