@@ -50,7 +50,7 @@ func NewOneDriveProvider(cfg OneDriveConfig) (*OneDriveProvider, error) {
 		cfg.Tenant = "common"
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 60 * time.Second}
+		cfg.HTTPClient = newHTTPClient(60 * time.Second)
 	}
 	if cfg.GraphBaseURL == "" {
 		cfg.GraphBaseURL = "https://graph.microsoft.com/v1.0"

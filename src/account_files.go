@@ -599,6 +599,10 @@ func fileSyncHasLocalChangesLocked() bool {
 // fileSyncUploadConcurrency 单轮并发上传线程数（用户决策：暂时固定最多 5 个）。
 const fileSyncUploadConcurrency = 5
 
+// fileSyncApplyDownloadConcurrency 应用远端改动时的并发下载数：与上传同量级，避免一次搬几百个
+// 文件时把 RTT 全排成串行；再大意义不大（OneDrive 会按账号限流）。
+const fileSyncApplyDownloadConcurrency = 5
+
 // fileSyncUploadTask 一个待上传文件（锁内构建，锁外执行）。
 type fileSyncUploadTask struct {
 	entryID    string
@@ -1206,34 +1210,61 @@ func fileSyncApplyAll(ctx context.Context, remote fileSyncRemote) (fileSyncApply
 		}
 	}
 	// 第二阶段：下载与删除
+	//
+	// 下载并发（最多 fileSyncApplyDownloadConcurrency 路）：一个条目几百个文件时，串行就是
+	// 几百个 RTT 的排队（2026-12-08 现场：295 个文件串行应用把整轮拖到十几分钟）。删除与条目级
+	// 动作仍串行——它们要改清单，串行才不会有相互依赖。
 	kept := make([]fileSyncAction, 0, len(rest))
-	for _, a := range rest {
-		// 上传由同步阶段负责（服务器可能仍下发 upload 动作）：不计入「远端更新」
-		if a.Kind == "upload" || a.Kind == "" {
-			continue
-		}
-		var err error
-		switch a.Kind {
-		case "download":
-			err = fileSyncApplyDownload(a, remote, ctx)
-		case "remove_file":
-			err = fileSyncApplyRemoveFile(a)
-		case "remove_entry":
-			err = fileSyncApplyRemoveEntry(a)
-		default:
-			err = nil
-		}
+	applyOne := func(a fileSyncAction, err error) {
 		if err != nil {
 			res.Failed++
 			res.Errors = append(res.Errors, fmt.Sprintf("%s/%s：%s", fileSyncEntryLabel(a.EntryID), a.RelPath, err.Error()))
 			kept = append(kept, a)
-			continue
+			return
 		}
 		res.Applied++
 		if a.Kind == "download" || a.Kind == "remove_file" {
 			res.Files++
 		} else {
 			res.Entries++
+		}
+	}
+
+	var downloads []fileSyncAction
+	for _, a := range rest {
+		// 上传由同步阶段负责（服务器可能仍下发 upload 动作）：不计入「远端更新」
+		if a.Kind == "upload" || a.Kind == "" {
+			continue
+		}
+		switch a.Kind {
+		case "download":
+			downloads = append(downloads, a)
+		case "remove_file":
+			applyOne(a, fileSyncApplyRemoveFile(a))
+		case "remove_entry":
+			applyOne(a, fileSyncApplyRemoveEntry(a))
+		}
+	}
+	if len(downloads) > 0 {
+		type downloadOutcome struct {
+			action fileSyncAction
+			err    error
+		}
+		out := make(chan downloadOutcome, len(downloads))
+		sem := make(chan struct{}, fileSyncApplyDownloadConcurrency)
+		var wg sync.WaitGroup
+		for _, a := range downloads {
+			wg.Add(1)
+			go func(a fileSyncAction) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				out <- downloadOutcome{action: a, err: fileSyncApplyDownload(a, remote, ctx)}
+			}(a)
+		}
+		go func() { wg.Wait(); close(out) }()
+		for o := range out {
+			applyOne(o.action, o.err)
 		}
 	}
 

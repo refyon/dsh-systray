@@ -30,6 +30,9 @@ type FileBlobMeta struct {
 type FileSnapshot struct {
 	Entries map[string]FileEntryMeta
 	Files   map[string]FileBlobMeta
+	// Removed 已被移除、且之后没有重新登记的条目（entryID → 移除时间，毫秒）。
+	// 本地还留着这个条目时据此下发 remove_entry；否则本机就会把它当成「远端丢了条目」再登记回去。
+	Removed map[string]int64
 }
 
 type FileLocalEntry struct {
@@ -65,7 +68,7 @@ func fileKey(entryID, rel string) string { return entryID + "\x00" + rel }
 
 // SnapshotFromOps 把文件 op-log 折叠成当前远端状态。
 func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
-	snap := FileSnapshot{Entries: map[string]FileEntryMeta{}, Files: map[string]FileBlobMeta{}}
+	snap := FileSnapshot{Entries: map[string]FileEntryMeta{}, Files: map[string]FileBlobMeta{}, Removed: map[string]int64{}}
 	removed := map[string]bool{}
 	for _, op := range ops {
 		switch op.Type {
@@ -74,6 +77,8 @@ func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
 				ID: op.EntryID, Name: op.Name, Kind: op.Kind, OriginDevice: op.HLC.Device,
 				CreatedAt: op.HLC.Wall, UpdatedAt: op.HLC.Wall,
 			}
+			delete(snap.Removed, op.EntryID) // 移除后又重新登记：墓碑作废
+			delete(removed, op.EntryID)
 		case cloudsync.OpRenameEntry:
 			if e, ok := snap.Entries[op.EntryID]; ok {
 				e.Name = op.Name
@@ -83,6 +88,7 @@ func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
 		case cloudsync.OpRemoveEntry:
 			removed[op.EntryID] = true
 			delete(snap.Entries, op.EntryID)
+			snap.Removed[op.EntryID] = op.HLC.Wall
 			for key, f := range snap.Files {
 				if f.EntryID == op.EntryID {
 					delete(snap.Files, key)
@@ -168,6 +174,15 @@ func PlanFileActions(localEntries []FileLocalEntry, localFiles []FileLocalFile, 
 	}
 	for _, e := range localEntries {
 		if remoteIDs[e.ID] {
+			continue
+		}
+		// 远端已移除过这个条目（墓碑仍在）：本机还留着副本 → 下发 remove_entry 让本机删掉；
+		// 否则会被当成「远端丢了条目」再登记回去，对端的移除等于白做（2026-12-08 现场：
+		// 对端移除的空 scripts 目录在本机被反复重建）。
+		if at, gone := snap.Removed[e.ID]; gone {
+			actions = append(actions, FileAction{
+				Kind: "remove_entry", EntryID: e.ID, Name: e.Name, EntryKind: e.Kind, Rev: at,
+			})
 			continue
 		}
 		actions = append(actions, FileAction{

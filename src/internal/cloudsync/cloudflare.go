@@ -45,7 +45,7 @@ func NewCloudflareProvider(cfg CloudflareConfig) (*CloudflareProvider, error) {
 		return nil, fmt.Errorf("%w: invalid Cloudflare base url", ErrInvalidInput)
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 60 * time.Second}
+		cfg.HTTPClient = newHTTPClient(60 * time.Second)
 	}
 	return &CloudflareProvider{
 		base: strings.TrimRight(cfg.BaseURL, "/"), client: cfg.HTTPClient,

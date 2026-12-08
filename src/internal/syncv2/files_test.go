@@ -107,3 +107,38 @@ func TestPlanFileActionsRemoteNewerDownloads(t *testing.T) {
 		t.Fatalf("actions = %+v", actions)
 	}
 }
+
+// TestPlanFileActionsRemoveEntryTombstone 远端移除过、本机还留着的条目要下发 remove_entry；
+// 重新登记之后墓碑作废（不能把本机又删一遍）；本机没有该条目时不下发动作。
+func TestPlanFileActionsRemoveEntryTombstone(t *testing.T) {
+	local := []FileLocalEntry{{ID: "e1", Name: "scripts", Kind: cloudsync.EntryKindDir}}
+	ops := []cloudsync.Op{
+		{OpID: "1", HLC: cloudsync.HLC{Wall: 1000, Device: "dev-a"}, Type: cloudsync.OpAddEntry, EntryID: "e1", Name: "scripts", Kind: cloudsync.EntryKindDir},
+		{OpID: "2", HLC: cloudsync.HLC{Wall: 2000, Device: "dev-b"}, Type: cloudsync.OpRemoveEntry, EntryID: "e1"},
+	}
+	actions := PlanFileActions(local, nil, SnapshotFromOps(ops))
+	if len(actions) != 1 || actions[0].Kind != "remove_entry" || actions[0].EntryID != "e1" {
+		t.Fatalf("远端移除过的条目应下发 remove_entry：%+v", actions)
+	}
+	if actions[0].Rev != 2000 {
+		t.Fatalf("remove_entry 应带墓碑时间：%+v", actions[0])
+	}
+
+	// 本机没有该条目：墓碑不产生任何动作。
+	if actions := PlanFileActions(nil, nil, SnapshotFromOps(ops)); len(actions) != 0 {
+		t.Fatalf("本机无该条目时不应产生动作：%+v", actions)
+	}
+
+	// 重新登记（add_entry 晚于 remove_entry）：墓碑作废，本机也有该条目 → 无动作。
+	ops = append(ops, cloudsync.Op{OpID: "3", HLC: cloudsync.HLC{Wall: 3000, Device: "dev-b"},
+		Type: cloudsync.OpAddEntry, EntryID: "e1", Name: "scripts", Kind: cloudsync.EntryKindDir})
+	if actions := PlanFileActions(local, nil, SnapshotFromOps(ops)); len(actions) != 0 {
+		t.Fatalf("重建后不应再有动作：%+v", actions)
+	}
+
+	// 没有墓碑、本机有而远端没有 → 仍按「补登记」处理（清单丢失自愈）。
+	actions = PlanFileActions([]FileLocalEntry{{ID: "e9", Name: "mine", Kind: cloudsync.EntryKindDir}}, nil, SnapshotFromOps(nil))
+	if len(actions) != 1 || actions[0].Kind != "create_entry" {
+		t.Fatalf("无墓碑时应补登记：%+v", actions)
+	}
+}
