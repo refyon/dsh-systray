@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -282,5 +285,62 @@ func TestSpacePruneBlobs(t *testing.T) {
 	}
 	if usage.Removed != 0 || usage.Skipped != 1 {
 		t.Fatalf("保护期内不应删除：%+v", usage)
+	}
+}
+
+// countingStore 统计对象 GET 次数：验证冷启动命中本地缓存后不再逐个联网取日志段。
+type countingStore struct {
+	ObjectStore
+	gets int
+}
+
+func (c *countingStore) Get(ctx context.Context, path string) (io.ReadCloser, error) {
+	c.gets++
+	return c.ObjectStore.Get(ctx, path)
+}
+
+// TestSpaceLoadOpsUsesDiskCache 日志段缓存要落盘：新建 Space（模拟重启托盘/刷新令牌）后直接复用，
+// 只做一次目录列举。没有这份缓存时，几百个段要逐个 GET，国内网络下首轮同步要几分钟
+//（2026-12-08 现场：665 段 → 启动到同步完成 7 分钟）。
+func TestSpaceLoadOpsUsesDiskCache(t *testing.T) {
+	_, store := newTestProvider(t)
+	sp := newTestSpace(t, store, "dev-a", 1000)
+	ctx := context.Background()
+	add := sp.NewOp(OpAddEntry, "e1")
+	add.Name, add.Kind = "docs", EntryKindDir
+	mustAppend(t, sp, add)
+
+	cachePath := filepath.Join(t.TempDir(), "opcache.json")
+	sp.SetCachePath(cachePath)
+	ops, err := sp.LoadOps(ctx)
+	if err != nil || len(ops) != 1 {
+		t.Fatalf("LoadOps: %v %d", err, len(ops))
+	}
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("应写出本地缓存：%v", err)
+	}
+
+	// 模拟重启：同一后端、同一缓存文件的新 Space。
+	cs := &countingStore{ObjectStore: store}
+	sp2 := newTestSpace(t, cs, "dev-a", 2000)
+	sp2.SetCachePath(cachePath)
+	ops2, err := sp2.LoadOps(ctx)
+	if err != nil || len(ops2) != 1 {
+		t.Fatalf("第二次 LoadOps: %v %d", err, len(ops2))
+	}
+	if cs.gets != 0 {
+		t.Fatalf("命中本地缓存后不应联网取段，实际 GET %d 次", cs.gets)
+	}
+
+	// 新增段后缓存要刷新：再一次 LoadOps 只取新增的那一段。
+	put := sp2.NewOp(OpPutFile, "e1")
+	put.RelPath, put.Blob, put.Size = "a.txt", strings.Repeat("a", 64), 5
+	mustAppend(t, sp2, put)
+	cs.gets = 0
+	if _, err := sp2.LoadOps(ctx); err != nil {
+		t.Fatalf("第三次 LoadOps: %v", err)
+	}
+	if cs.gets != 1 {
+		t.Fatalf("只应拉取新增段，实际 GET %d 次", cs.gets)
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +21,26 @@ const (
 	// SpaceRoot 是所有后端上的同步根目录名。
 	SpaceRoot   = ".dsh-systray"
 	SpaceSchema = 1
+	// opCacheVersion 本地操作日志缓存格式版本（结构变化时递增，旧缓存自动作废）。
+	opCacheVersion = 1
+	// opCacheMaxBytes 本地缓存文件上限（超过就不写，避免异常空间把磁盘写满）。
+	opCacheMaxBytes = 16 << 20
+	// opFetchConcurrency 拉取新日志段的并发数（每个段是一个小对象，主要是 RTT 开销）。
+	opFetchConcurrency = 12
 )
+
+// diskOpCache 本地操作日志缓存：路径 → 段内容（段文件不可变，按 etag/size/mtime 校验复用）。
+type diskOpCache struct {
+	Version  int                      `json:"version"`
+	Segments map[string]diskOpSegment `json:"segments"`
+}
+
+type diskOpSegment struct {
+	ETag  string `json:"etag,omitempty"`
+	Size  int64  `json:"size,omitempty"`
+	MTime int64  `json:"mtime,omitempty"` // UnixNano
+	Ops   []Op   `json:"ops"`
+}
 
 type SpaceInfo struct {
 	Schema    int    `json:"schema"`
@@ -35,6 +56,9 @@ type Space struct {
 	mu       sync.Mutex
 	opMu     sync.Mutex
 	opCache  map[string]cachedOps
+	// cachePath 操作日志的本地持久缓存（空 = 只缓存到进程内存）。
+	cachePath    string
+	cacheTried   bool
 }
 
 type cachedOps struct {
@@ -60,6 +84,70 @@ func NewSpace(store ObjectStore, deviceID string, clock *Clock) (*Space, error) 
 func (s *Space) DeviceID() string   { return s.deviceID }
 func (s *Space) Clock() *Clock      { return s.clock }
 func (s *Space) Store() ObjectStore { return s.store }
+
+// SetCachePath 指定操作日志的本地持久缓存文件（空 = 只缓存到进程内存）。
+//
+// 为什么要落盘：日志段是「一个 op 一个对象」，几百个文件就是几百个对象；每次启动托盘、或刷新令牌
+// 重建 Space 时都要把它们逐个 GET 回来，国内到 graph.microsoft.com 的 RTT 下要几分钟
+// （2026-12-08 现场：665 段 → 启动后首轮同步约 7 分钟）。段文件不可变，本地缓存按 etag/size/mtime
+// 校验后可直接复用，冷启动只剩一次目录列举。
+func (s *Space) SetCachePath(path string) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.cachePath = strings.TrimSpace(path)
+}
+
+// loadDiskCacheLocked 首次读取本地缓存（调用方须持有 opMu）。
+func (s *Space) loadDiskCacheLocked() {
+	if s.cacheTried || s.cachePath == "" || len(s.opCache) > 0 {
+		return
+	}
+	s.cacheTried = true
+	data, err := os.ReadFile(s.cachePath)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	var disk diskOpCache
+	if json.Unmarshal(data, &disk) != nil || disk.Version != opCacheVersion {
+		return
+	}
+	if s.opCache == nil {
+		s.opCache = make(map[string]cachedOps, len(disk.Segments))
+	}
+	for path, seg := range disk.Segments {
+		s.opCache[path] = cachedOps{
+			etag:  seg.ETag,
+			size:  seg.Size,
+			mtime: time.Unix(0, seg.MTime),
+			ops:   seg.Ops,
+		}
+	}
+}
+
+// saveDiskCacheLocked 把当前缓存写回磁盘（调用方须持有 opMu；失败只影响下次冷启动的快慢）。
+func (s *Space) saveDiskCacheLocked() {
+	if s.cachePath == "" {
+		return
+	}
+	disk := diskOpCache{Version: opCacheVersion, Segments: make(map[string]diskOpSegment, len(s.opCache))}
+	for path, entry := range s.opCache {
+		disk.Segments[path] = diskOpSegment{
+			ETag: entry.etag, Size: entry.size, MTime: entry.mtime.UnixNano(), Ops: entry.ops,
+		}
+	}
+	data, err := json.Marshal(disk)
+	if err != nil || len(data) > opCacheMaxBytes {
+		return
+	}
+	tmp := s.cachePath + ".tmp"
+	if err := os.MkdirAll(filepath.Dir(s.cachePath), 0o700); err != nil {
+		return
+	}
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, s.cachePath)
+}
 
 func (s *Space) Root() string { return SpaceRoot }
 
@@ -126,6 +214,7 @@ func (s *Space) LoadOps(ctx context.Context) ([]Op, error) {
 	var pending []ObjectInfo
 	nextCache := map[string]cachedOps{}
 	s.opMu.Lock()
+	s.loadDiskCacheLocked() // 冷启动时把上次的段内容读回来，只有新段需要联网
 	cache := make(map[string]cachedOps, len(s.opCache))
 	for path, entry := range s.opCache {
 		cache[path] = entry
@@ -150,7 +239,7 @@ func (s *Space) LoadOps(ctx context.Context) ([]Op, error) {
 		err  error
 	}
 	results := make([]fetchResult, len(pending))
-	sem := make(chan struct{}, 6)
+	sem := make(chan struct{}, opFetchConcurrency)
 	var wg sync.WaitGroup
 	for i, obj := range pending {
 		wg.Add(1)
@@ -196,7 +285,11 @@ func (s *Space) LoadOps(ctx context.Context) ([]Op, error) {
 		}
 	}
 	s.opMu.Lock()
+	prev := len(s.opCache)
 	s.opCache = nextCache
+	if len(pending) > 0 || len(nextCache) != prev {
+		s.saveDiskCacheLocked() // 有新段（或段被压实删除）时刷新本地缓存
+	}
 	s.opMu.Unlock()
 	return SortOps(ops), nil
 }

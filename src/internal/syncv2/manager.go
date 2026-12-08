@@ -3,9 +3,12 @@ package syncv2
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -373,6 +376,9 @@ func (m *Manager) Space(ctx context.Context) (*cloudsync.Space, error) {
 	if err != nil {
 		return nil, err
 	}
+	if path := m.opCachePath(); path != "" {
+		space.SetCachePath(path)
+	}
 	if err := space.Ensure(ctx); err != nil {
 		return nil, err
 	}
@@ -391,6 +397,25 @@ func (m *Manager) Settings(ctx context.Context) (*cloudsync.SettingsStore, error
 		return nil, err
 	}
 	return cloudsync.NewSettingsStore(space)
+}
+
+// opCachePath 操作日志本地缓存文件路径（与凭据同目录；按 provider + 账号分文件，切换账号/后端互不污染）。
+//
+// 冷启动时没有这份缓存，Space 只能把所有日志段逐个 GET 回来——几百个文件的空间在国内网络下要几分钟。
+func (m *Manager) opCachePath() string {
+	m.mu.Lock()
+	cred := m.cfg.CredentialPath
+	account := m.cfg.AccountID
+	provider := string(m.cfg.Provider)
+	if m.provider != nil {
+		provider = m.provider.ID()
+	}
+	m.mu.Unlock()
+	if strings.TrimSpace(cred) == "" || strings.TrimSpace(account) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(provider + "\x00" + account))
+	return filepath.Join(filepath.Dir(cred), "opcache-"+hex.EncodeToString(sum[:8])+".json")
 }
 
 func (m *Manager) ensureFreshTokenLocked(ctx context.Context) error {
