@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -401,5 +402,79 @@ func TestSpacePutBlobFreshSkipsStat(t *testing.T) {
 	got, err := sp.GetBlob(ctx, hash)
 	if err != nil || !bytes.Equal(got, fresh) {
 		t.Fatalf("按摘要应能读回：%v", err)
+	}
+}
+
+// TestSpaceCompactLogsMergesSegments 本设备日志段攒多了要合并成一个：每文件改动一个段，
+// 几百个文件就是几百个对象，每轮列举与冷启动都会被拖慢。
+func TestSpaceCompactLogsMergesSegments(t *testing.T) {
+	_, store := newTestProvider(t)
+	sp := newTestSpace(t, store, "dev-a", 1000)
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		add := sp.NewOp(OpAddEntry, fmt.Sprintf("e%d", i))
+		add.Name, add.Kind = fmt.Sprintf("n%d", i), EntryKindDir
+		mustAppend(t, sp, add)
+	}
+	if ops, err := sp.LoadOps(ctx); err != nil || len(ops) != 4 {
+		t.Fatalf("LoadOps: %v %d", err, len(ops))
+	}
+
+	res, err := sp.CompactLogs(ctx, 3, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("CompactLogs: %v", err)
+	}
+	if res.Devices != 1 || res.Before != 4 || res.After != 1 || res.Ops != 4 {
+		t.Fatalf("压实结果 = %+v", res)
+	}
+	ops, err := sp.LoadOps(ctx)
+	if err != nil || len(ops) != 4 {
+		t.Fatalf("压实后 op 不能丢：%v %d", err, len(ops))
+	}
+	objects, err := store.List(ctx, SpaceRoot+"/logs/dev-a/")
+	if err != nil || len(objects) != 1 {
+		t.Fatalf("压实后应只剩 1 段：%v %d", err, len(objects))
+	}
+	// 段数已低于阈值：再压实什么都不做
+	if res2, err := sp.CompactLogs(ctx, 3, 7*24*time.Hour); err != nil || res2.Devices != 0 {
+		t.Fatalf("重复压实应无动作：%+v %v", res2, err)
+	}
+}
+
+// TestSpaceCompactLogsSkipsFreshForeignDevice 别的设备的目录只在「段数多且最新段已过期」时才压实；
+// 活跃设备正在写的段不能被合并（会与它的写入冲突）。
+func TestSpaceCompactLogsSkipsFreshForeignDevice(t *testing.T) {
+	_, store := newTestProvider(t)
+	sp := newTestSpace(t, store, "dev-a", 1000)
+	ctx := context.Background()
+	writeForeign := func(modTime time.Time) {
+		for i := 0; i < 3; i++ {
+			op := Op{OpID: fmt.Sprintf("b-%d", i), HLC: HLC{Wall: int64(1000 + i), Device: "dev-b"},
+				Type: OpAddEntry, EntryID: fmt.Sprintf("be%d", i), Name: "n", Kind: EntryKindDir}
+			data, _ := json.Marshal([]Op{op})
+			path := fmt.Sprintf("%s/logs/dev-b/%d-x.json", SpaceRoot, 1000+i)
+			if err := store.Put(ctx, path, bytes.NewReader(data), int64(len(data)), modTime); err != nil {
+				t.Fatalf("写外部段失败: %v", err)
+			}
+		}
+	}
+	writeForeign(time.Now())
+	if _, err := sp.LoadOps(ctx); err != nil {
+		t.Fatalf("LoadOps: %v", err)
+	}
+	if res, err := sp.CompactLogs(ctx, 2, 7*24*time.Hour); err != nil || res.Devices != 0 {
+		t.Fatalf("活跃的外部设备不应被压实：%+v %v", res, err)
+	}
+
+	writeForeign(time.Now().Add(-8 * 24 * time.Hour))
+	if _, err := sp.LoadOps(ctx); err != nil {
+		t.Fatalf("LoadOps: %v", err)
+	}
+	res, err := sp.CompactLogs(ctx, 2, 7*24*time.Hour)
+	if err != nil || res.Devices != 1 || res.Before != 3 || res.After != 1 {
+		t.Fatalf("过期设备的目录应被压实：%+v %v", res, err)
+	}
+	if ops, err := sp.LoadOps(ctx); err != nil || len(ops) != 3 {
+		t.Fatalf("外部设备的 op 不能丢：%v %d", err, len(ops))
 	}
 }

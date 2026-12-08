@@ -27,6 +27,8 @@ const (
 	opCacheMaxBytes = 16 << 20
 	// opFetchConcurrency 拉取新日志段的并发数（每个段是一个小对象，主要是 RTT 开销）。
 	opFetchConcurrency = 12
+	// opSegmentMaxBytes 压实后单个段的目标上限：LoadOps 读单段的上限是 16 MB，留足余量。
+	opSegmentMaxBytes = 4 << 20
 )
 
 // diskOpCache 本地操作日志缓存：路径 → 段内容（段文件不可变，按 etag/size/mtime 校验复用）。
@@ -59,6 +61,8 @@ type Space struct {
 	// cachePath 操作日志的本地持久缓存（空 = 只缓存到进程内存）。
 	cachePath  string
 	cacheTried bool
+	// deviceLogs 最近一次列举得到的各设备日志目录规模（压实决策用）。
+	deviceLogs map[string]DeviceLogStat
 }
 
 type cachedOps struct {
@@ -213,6 +217,11 @@ func (s *Space) LoadOps(ctx context.Context) ([]Op, error) {
 	var cached []cachedSegment
 	var pending []ObjectInfo
 	nextCache := map[string]cachedOps{}
+	if stats := logDeviceStats(objects); len(stats) > 0 {
+		s.opMu.Lock()
+		s.deviceLogs = stats
+		s.opMu.Unlock()
+	}
 	s.opMu.Lock()
 	s.loadDiskCacheLocked() // 冷启动时把上次的段内容读回来，只有新段需要联网
 	cache := make(map[string]cachedOps, len(s.opCache))
@@ -331,6 +340,214 @@ func (s *Space) AppendOps(ctx context.Context, ops []Op) error {
 	segment := fmt.Sprintf("%d-%s.json", time.Now().UnixNano(), name)
 	objPath := s.path("logs", safeSegment(s.deviceID), segment)
 	return s.store.Put(ctx, objPath, bytes.NewReader(data), int64(len(data)), time.Now())
+}
+
+// DeviceLogStat 某个设备日志目录的规模（段数 + 最新段写入时间）。
+type DeviceLogStat struct {
+	Count  int
+	Newest time.Time
+}
+
+// logDeviceStats 从一次列举结果统计各设备目录的段数（key = logs/ 下的目录名）。
+func logDeviceStats(objects []ObjectInfo) map[string]DeviceLogStat {
+	out := map[string]DeviceLogStat{}
+	const marker = "/logs/"
+	for _, obj := range objects {
+		if !strings.HasSuffix(obj.Path, ".json") {
+			continue
+		}
+		i := strings.Index(obj.Path, marker)
+		if i < 0 {
+			continue
+		}
+		rest := obj.Path[i+len(marker):]
+		dev, _, ok := strings.Cut(rest, "/")
+		if !ok || dev == "" {
+			continue
+		}
+		st := out[dev]
+		st.Count++
+		if obj.ModTime.After(st.Newest) {
+			st.Newest = obj.ModTime
+		}
+		out[dev] = st
+	}
+	return out
+}
+
+// LogStats 各设备日志目录的规模（最近一次 LoadOps 的列举结果；未列过时为空）。
+func (s *Space) LogStats() map[string]DeviceLogStat {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	out := make(map[string]DeviceLogStat, len(s.deviceLogs))
+	for k, v := range s.deviceLogs {
+		out[k] = v
+	}
+	return out
+}
+
+// CompactResult 一次日志压实的统计。
+type CompactResult struct {
+	Devices int   // 参与压实的设备目录数
+	Before  int   // 压实前的段数
+	After   int   // 压实后的段数
+	Ops     int   // 合并的操作数
+	Bytes   int64 // 写回的字节数
+}
+
+// compactDeviceLog 把一个设备目录里的日志段合并成少量段。
+//
+// 只动传入的目录：日志按设备追加，各自的目录只有自己会写。顺序是「先写合并段、再删旧段」，
+// 中途失败最多留下重复 op（LoadOps 用 opId 去重），不会丢数据。
+func (s *Space) compactDeviceLog(ctx context.Context, dev string, minSegments int) (CompactResult, error) {
+	var res CompactResult
+	prefix := s.path("logs", dev) + "/"
+	objects, err := s.store.List(ctx, prefix)
+	if err != nil {
+		if isNotFound(err) {
+			return res, nil
+		}
+		return res, err
+	}
+	var segs []ObjectInfo
+	for _, obj := range objects {
+		if strings.HasSuffix(obj.Path, ".json") {
+			segs = append(segs, obj)
+		}
+	}
+	res.Before = len(segs)
+	if len(segs) < minSegments {
+		res.After = len(segs)
+		return res, nil
+	}
+
+	var ops []Op
+	for _, obj := range segs {
+		segment, err := s.segmentOps(ctx, obj)
+		if err != nil {
+			return res, err
+		}
+		for _, op := range segment {
+			if err := op.Validate(); err != nil {
+				return res, fmt.Errorf("cloudsync: invalid op in %s: %w", obj.Path, err)
+			}
+		}
+		ops = append(ops, segment...)
+	}
+	ops = SortOps(ops)
+	if len(ops) == 0 {
+		return res, nil
+	}
+
+	now := time.Now()
+	var written []ObjectInfo
+	var chunks [][]Op
+	for _, chunk := range splitOpsBySize(ops, opSegmentMaxBytes) {
+		data, err := json.Marshal(chunk)
+		if err != nil {
+			return res, err
+		}
+		name, err := randomHex(8)
+		if err != nil {
+			return res, err
+		}
+		objPath := fmt.Sprintf("%s%d-%s.json", prefix, now.UnixNano(), name)
+		if err := s.store.Put(ctx, objPath, bytes.NewReader(data), int64(len(data)), now); err != nil {
+			return res, err
+		}
+		written = append(written, ObjectInfo{Path: objPath, Size: int64(len(data)), ModTime: now})
+		chunks = append(chunks, chunk)
+		res.Bytes += int64(len(data))
+	}
+	// 合并段已就位，才删旧段。逐个删在 RTT 主导的链路上太慢（每段 1 个请求），有界并发删。
+	var delErr error
+	var delOnce sync.Once
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for _, obj := range segs {
+		wg.Add(1)
+		go func(obj ObjectInfo) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if err := s.store.Delete(ctx, obj.Path); err != nil && !isNotFound(err) {
+				delOnce.Do(func() { delErr = err })
+			}
+		}(obj)
+	}
+	wg.Wait()
+	if delErr != nil {
+		return res, delErr
+	}
+
+	res.After = len(written)
+	res.Ops = len(ops)
+	s.opMu.Lock()
+	for _, obj := range segs {
+		delete(s.opCache, obj.Path)
+	}
+	for i, obj := range written {
+		s.opCache[obj.Path] = cachedOps{size: obj.Size, mtime: obj.ModTime, ops: chunks[i]}
+	}
+	s.deviceLogs[dev] = DeviceLogStat{Count: len(written), Newest: now}
+	s.saveDiskCacheLocked()
+	s.opMu.Unlock()
+	return res, nil
+}
+
+// CompactLogs 压实日志：自己的目录总是可压实；别的设备目录只有在「段数够多」且「最新段已过期」
+// 时才动（设备长期不在线，留着几百个段只会拖慢每轮列举）。
+//
+// staleAge 取大一点（默认 7 天）：设备离线几天再回来时，它新写的段不在我们的列举结果里、
+// 不会被删，最多让别人多读一次合并段。
+func (s *Space) CompactLogs(ctx context.Context, minSegments int, staleAge time.Duration) (CompactResult, error) {
+	var total CompactResult
+	stats := s.LogStats()
+	own := safeSegment(s.deviceID)
+	for dev, st := range stats {
+		if st.Count < minSegments {
+			continue
+		}
+		if dev != own && (staleAge > 0 && st.Newest.After(time.Now().Add(-staleAge))) {
+			continue // 对方还活跃：不碰它的目录
+		}
+		res, err := s.compactDeviceLog(ctx, dev, minSegments)
+		if err != nil {
+			return total, err
+		}
+		if res.After >= res.Before {
+			continue
+		}
+		total.Devices++
+		total.Before += res.Before
+		total.After += res.After
+		total.Ops += res.Ops
+		total.Bytes += res.Bytes
+	}
+	return total, nil
+}
+
+// segmentOps 读一个日志段的 op（先查内存缓存，未命中再联网）。
+func (s *Space) segmentOps(ctx context.Context, obj ObjectInfo) ([]Op, error) {
+	s.opMu.Lock()
+	entry, ok := s.opCache[obj.Path]
+	s.opMu.Unlock()
+	if ok && cachedObjectMatches(obj, entry) {
+		return entry.ops, nil
+	}
+	r, err := s.store.Get(ctx, obj.Path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readAllLimit(r, 16<<20)
+	if err != nil {
+		return nil, err
+	}
+	var segment []Op
+	if err := json.Unmarshal(data, &segment); err != nil {
+		return nil, fmt.Errorf("cloudsync: decode op segment %s: %w", obj.Path, err)
+	}
+	return segment, nil
 }
 
 func (s *Space) NewOp(typ OpType, entryID string) Op {
@@ -509,4 +726,36 @@ func safeSegment(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// splitOpsBySize 把 op 按序列化后的大小切成若干块（单段过大时 LoadOps 会读不出来）。
+func splitOpsBySize(ops []Op, maxBytes int) [][]Op {
+	if len(ops) == 0 {
+		return nil
+	}
+	if maxBytes <= 0 {
+		return [][]Op{ops}
+	}
+	var out [][]Op
+	var cur []Op
+	size := 2 // "[]"
+	for _, op := range ops {
+		// 每条 op 的 JSON 大致长度：用一次 marshal 估重（量小，几百字节）
+		data, err := json.Marshal(op)
+		if err != nil {
+			continue
+		}
+		need := len(data) + 1
+		if len(cur) > 0 && size+need > maxBytes {
+			out = append(out, cur)
+			cur = nil
+			size = 2
+		}
+		cur = append(cur, op)
+		size += need
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
 }

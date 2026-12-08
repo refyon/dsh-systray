@@ -245,6 +245,28 @@ func (r *v2FileRemote) PruneBlobs(ctx context.Context, minAge time.Duration) (cl
 	return usage, nil
 }
 
+// LogStats 最近一次对账列举到的各设备日志段规模（压实决策用）。
+func (r *v2FileRemote) LogStats(ctx context.Context) map[string]cloudsync.DeviceLogStat {
+	space, err := r.mgr.Space(ctx)
+	if err != nil {
+		return nil
+	}
+	return space.LogStats()
+}
+
+// CompactLogs 压实日志段：本设备目录总是可压实，别的设备目录只在段数多且最新段过期时动。
+func (r *v2FileRemote) CompactLogs(ctx context.Context, minSegments int, staleAge time.Duration) (cloudsync.CompactResult, error) {
+	space, err := r.mgr.Space(ctx)
+	if err != nil {
+		return cloudsync.CompactResult{}, fileSyncV2Error(err)
+	}
+	res, err := space.CompactLogs(ctx, minSegments, staleAge)
+	if err != nil {
+		return res, fileSyncV2Error(err)
+	}
+	return res, nil
+}
+
 func fileSyncQuotaFromStatus(st syncv2.Status) fileQuota {
 	return fileQuota{Used: st.QuotaUsed, Limit: st.QuotaTotal, Tier: st.Provider}
 }

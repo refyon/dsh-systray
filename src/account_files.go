@@ -982,6 +982,54 @@ func fileSyncPruneSpaceBlobs(ctx context.Context, remote fileSyncRemote) {
 	}
 }
 
+// fileSyncLogCompactInterval 日志压实的节流间隔：压实要读旧段、写合并段、删旧段，别每轮都做。
+const fileSyncLogCompactInterval = 30 * time.Minute
+
+// fileSyncLogCompactMinSegments 单个设备目录攒到多少段才值得压实。
+const fileSyncLogCompactMinSegments = 128
+
+// fileSyncLogCompactStaleAge 别的设备目录多久没更新才允许压实（设备离线几天再回来时，它新写的段
+// 不在我们的列举结果里，不会被删）。
+const fileSyncLogCompactStaleAge = 7 * 24 * time.Hour
+
+// fileSyncLogCompactedAt 进程内节流时间戳（同步是单飞，不需要额外加锁）。
+var fileSyncLogCompactedAt time.Time
+
+// fileSyncCompactSpaceLogs 压实操作日志段：每个文件改动写一个段，几百个文件就是几百个对象，每轮
+// 列举与冷启动都会被拖慢。压实后每个设备目录只剩个位数的段（2026-12-08 现场：677 段/3.5 MB）。
+func fileSyncCompactSpaceLogs(ctx context.Context, remote fileSyncRemote) {
+	compactor, ok := remote.(interface {
+		LogStats(context.Context) map[string]cloudsync.DeviceLogStat
+		CompactLogs(context.Context, int, time.Duration) (cloudsync.CompactResult, error)
+	})
+	if !ok {
+		return
+	}
+	if !fileSyncLogCompactedAt.IsZero() && time.Since(fileSyncLogCompactedAt) < fileSyncLogCompactInterval {
+		return
+	}
+	need := false
+	for _, st := range compactor.LogStats(ctx) {
+		if st.Count >= fileSyncLogCompactMinSegments {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	fileSyncLogCompactedAt = time.Now()
+	res, err := compactor.CompactLogs(ctx, fileSyncLogCompactMinSegments, fileSyncLogCompactStaleAge)
+	if err != nil {
+		log.Printf("[files] 压实同步日志失败（稍后重试）: %v", err)
+		return
+	}
+	if res.Devices > 0 {
+		logUI("已压实同步日志", fmt.Sprintf("%d 个设备目录：%d 段 → %d 段（%d 条操作）",
+			res.Devices, res.Before, res.After, res.Ops))
+	}
+}
+
 // fileSyncCheck 一次完整同步：扫描 → 上传本机变更 → 传播本机删除 → 对账取待应用动作。
 func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, error) {
 	var res fileSyncResult
@@ -1103,6 +1151,7 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 		logUI("清理残留同步条目", id)
 	}
 	fileSyncPruneSpaceBlobs(ctx, remote)
+	fileSyncCompactSpaceLogs(ctx, remote)
 	if q2, qerr := remote.Quota(ctx); qerr == nil {
 		q = q2
 	}
