@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dsh-systray/internal/cloudsync"
+
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -929,6 +931,47 @@ func fileSyncFilterActionsLocked(actions []fileSyncAction, remoteIDs map[string]
 	return out, skipped, orphans
 }
 
+// fileSyncSpacePruneInterval 回收旧版本的节奏：空间变化慢，不必每轮同步都列一遍远端对象。
+const fileSyncSpacePruneInterval = 6 * time.Hour
+
+// fileSyncBlobMinAge 旧版本的保护期：刚上传、op 还没写出的对象不能删（见 cloudsync.Space.PruneBlobs）。
+const fileSyncBlobMinAge = 24 * time.Hour
+
+// fileSyncPruneSpaceBlobs 统计同步空间占用并回收旧版本（仅 v2 内容寻址后端；节流）。
+//
+// v2 空间按内容哈希存 blob，改内容/删条目都只追加 op，旧对象永不释放——持续编辑大文件会把空间
+// 撑到实际内容的几十倍（2026-12-08 现场：1.8 MB 的 MEMORY.md 攒了 36 个版本、63 MB）。
+func fileSyncPruneSpaceBlobs(ctx context.Context, remote fileSyncRemote) {
+	pruner, ok := remote.(interface {
+		PruneBlobs(context.Context, time.Duration) (cloudsync.SpaceUsage, error)
+	})
+	if !ok {
+		return
+	}
+	fileSyncMu.Lock()
+	last := fileSyncCur.SpaceCheckedAt
+	fileSyncMu.Unlock()
+	if last > 0 && time.Since(time.Unix(last, 0)) < fileSyncSpacePruneInterval {
+		return
+	}
+	usage, err := pruner.PruneBlobs(ctx, fileSyncBlobMinAge)
+	fileSyncMu.Lock()
+	defer fileSyncMu.Unlock()
+	// 失败也记时间：否则每轮同步都会重试并把日志刷满（6 小时后再试）
+	fileSyncCur.SpaceCheckedAt = time.Now().Unix()
+	if err != nil {
+		_ = saveFileSyncStateLocked(fileSyncCur)
+		log.Printf("[files] 同步空间统计/回收旧版本失败（%s 后重试）: %v", fileSyncSpacePruneInterval, err)
+		return
+	}
+	fileSyncCur.SpaceUsed = usage.LiveBytes
+	fileSyncCur.SpaceObjects = usage.Objects
+	_ = saveFileSyncStateLocked(fileSyncCur)
+	if usage.Removed > 0 {
+		logUI("已回收同步空间的旧版本", fmt.Sprintf("%d 个（%.1f MB），现存 %d 个对象", usage.Removed, float64(usage.FreedBytes)/(1<<20), usage.Objects))
+	}
+}
+
 // fileSyncCheck 一次完整同步：扫描 → 上传本机变更 → 传播本机删除 → 对账取待应用动作。
 func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, error) {
 	var res fileSyncResult
@@ -1047,6 +1090,7 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 		fileSyncMu.Unlock()
 		logUI("清理残留同步条目", id)
 	}
+	fileSyncPruneSpaceBlobs(ctx, remote)
 	if q2, qerr := remote.Quota(ctx); qerr == nil {
 		q = q2
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -350,5 +351,84 @@ func TestInstallPluginFallsBackToGitHubOrigin(t *testing.T) {
 	}
 	if got := calls[1][len(calls[1])-1]; got != "github:refyon/restrict-discipline" {
 		t.Fatalf("回退参数 = %q, want github:refyon/restrict-discipline", got)
+	}
+}
+
+// writeGitLockfile 在 profile 目录写一条 pnpm-lock 的 git 解析条目（模拟 pnpm 装完后的结果）。
+func writeGitLockfile(t *testing.T, dir, name, repo, sha string) {
+	t.Helper()
+	line := "  " + name + "@git+https://github.com/" + repo + ".git#" + sha + ":\n"
+	if err := os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte("packages:\n"+line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPluginApplySpecKeepsGitPin 固定 commit 的 git 记录要原样交给 pnpm（github:owner/repo#<sha> 幂等），
+// 并在装后校验 commit：达不到就报错，别静默成功把同一项无限交回待生效。
+func TestPluginApplySpecKeepsGitPin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("DSH_HOME", home)
+	writeTestProfile(t, home, "web", map[string]string{"pkg-a": "git+https://github.com/o/r.git"},
+		map[string]string{"pkg-a": "1.5.1"})
+	dir := filepath.Join(home, "profiles", "web")
+	pin := strings.Repeat("a", 40)
+
+	spec, exact, skip := pluginApplySpec(dir, "pkg-a",
+		pluginOpValue{Action: "update", Spec: "github:o/r#" + pin, Source: "github", Version: "1.5.1"})
+	if skip || exact != "" || spec != "github:o/r#"+pin {
+		t.Fatalf("固定 commit 的记录应原样安装：spec=%q exact=%q skip=%v", spec, exact, skip)
+	}
+
+	writeGitLockfile(t, dir, "pkg-a", "o/r", strings.Repeat("b", 40))
+	if err := verifyInstalledGitRef(dir, "pkg-a", pin); err == nil {
+		t.Fatal("lockfile 里的 commit 与目标不符必须报错")
+	}
+	writeGitLockfile(t, dir, "pkg-a", "o/r", pin)
+	if err := verifyInstalledGitRef(dir, "pkg-a", pin); err != nil {
+		t.Fatalf("commit 一致时应通过：%v", err)
+	}
+}
+
+// TestInstallPluginsIntoProfileBatchOneRestart 同环境的多条插件变更合并成一次 pnpm add 与一次停服重启
+//（逐条装会在几十秒内反复重启服务，2026-12-08 现场）。
+func TestInstallPluginsIntoProfileBatchOneRestart(t *testing.T) {
+	oldPref := launchTargetPref
+	launchTargetPref = launchTargetWeb
+	t.Cleanup(func() { launchTargetPref = oldPref })
+
+	dir := writeProfileFixture(t, `"pkg-a":"^1.0.0","pkg-b":"^2.0.0"`, `"@deepseek-ai/dsh-base"`)
+	stubPluginImportCheck(t, "", "")
+	stops := stubServiceStop(t)
+	oldVerify, oldReason := serverVerify, serverVerifyReason
+	serverVerify = func() bool { return true }
+	serverVerifyReason = func() (bool, string) { return true, "" }
+	t.Cleanup(func() { serverVerify, serverVerifyReason = oldVerify, oldReason })
+
+	var calls [][]string
+	oldRun := runProfileCmdFn
+	runProfileCmdFn = func(_ string, _ string, args ...string) error {
+		calls = append(calls, append([]string(nil), args...))
+		return nil
+	}
+	t.Cleanup(func() { runProfileCmdFn = oldRun })
+
+	err := installPluginsIntoProfileBatch(dir, accountPluginProfile, []pluginInstallTarget{
+		{Name: "pkg-a", Dep: "pkg-a@1.0.0"},
+		{Name: "pkg-b", Dep: "pkg-b@2.0.0"},
+	})
+	if err != nil {
+		t.Fatalf("批量安装不应失败: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("只应执行一次 pnpm add，实际 %d 次：%v", len(calls), calls)
+	}
+	if len(calls[0]) != 3 || calls[0][0] != "add" || calls[0][1] != "pkg-a@1.0.0" || calls[0][2] != "pkg-b@2.0.0" {
+		t.Fatalf("pnpm 参数 = %v", calls[0])
+	}
+	if got := stops(); got != 1 {
+		t.Fatalf("应只停服一次，实际 %d 次", got)
+	}
+	if names := profileBundleNames(dir); len(names) != 2 {
+		t.Fatalf("两个插件都应登记进激活清单，实际 %v", names)
 	}
 }

@@ -274,8 +274,12 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 		}
 		return keys[i] < keys[j]
 	})
-	var failed []string
-	for i, key := range keys {
+	// 插件变更按 profile 聚合：一次 pnpm add + 一次停服/重启校验（逐键应用会把重启次数放大到条目数）；
+	// 卸载与坏值仍走单键路径（卸载要连同激活清单一起处理）。
+	var others []string
+	var groupOrder []string
+	groups := map[string][]pluginPendingTarget{}
+	for _, key := range keys {
 		if !syncV2SettingsKeyApplicable(key) {
 			delete(syncV2SettingsCur.Pending, key)
 			continue
@@ -289,13 +293,50 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 			syncV2SettingsCur.Baseline[key] = value
 			continue
 		}
-		splash.Update(TF("正在应用同步改动（%d/%d）：%s", i+1, len(keys), accountApplyLabel(key)), float64(i+1)/float64(len(keys)+1))
+		profile, name, isPlugin := splitPluginKey(key)
+		if !isPlugin {
+			others = append(others, key)
+			continue
+		}
+		var v pluginOpValue
+		if json.Unmarshal(value, &v) != nil || v.Action == "remove" {
+			others = append(others, key)
+			continue
+		}
+		if _, ok := groups[profile]; !ok {
+			groupOrder = append(groupOrder, profile)
+		}
+		groups[profile] = append(groups[profile], pluginPendingTarget{Key: key, Name: name, Value: v, Raw: value})
+	}
+
+	total := len(others) + len(groupOrder)
+	step := 0
+	var failed []string
+	for _, key := range others {
+		step++
+		value := syncV2SettingsCur.Pending[key]
+		splash.Update(TF("正在应用同步改动（%d/%d）：%s", step, total, accountApplyLabel(key)), float64(step)/float64(total+1))
 		if err := applyKeyTargetWithRetry(ctx, key, value, func(string, float64) {}, 0); err != nil {
 			failed = append(failed, accountApplyLabel(key)+"："+err.Error())
 			continue
 		}
 		delete(syncV2SettingsCur.Pending, key)
 		syncV2SettingsCur.Baseline[key] = value
+	}
+	for _, profile := range groupOrder {
+		items := groups[profile]
+		step++
+		splash.Update(TF("正在应用同步改动（%d/%d）：%s", step, total, pluginGroupLabel(profile, items)), float64(step)/float64(total+1))
+		if err := applyPluginGroupWithRetry(ctx, profile, items, func(string, float64) {}, 0); err != nil {
+			for _, it := range items {
+				failed = append(failed, pluginGroupLabel(profile, []pluginPendingTarget{it})+"："+err.Error())
+			}
+			continue
+		}
+		for _, it := range items {
+			delete(syncV2SettingsCur.Pending, it.Key)
+			syncV2SettingsCur.Baseline[it.Key] = it.Raw
+		}
 	}
 	if err := saveSyncV2SettingsLocked(); err != nil {
 		syncV2SettingsErr = err.Error()

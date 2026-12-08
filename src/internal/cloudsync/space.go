@@ -284,6 +284,57 @@ func (s *Space) GetBlob(ctx context.Context, hash string) ([]byte, error) {
 	return data, nil
 }
 
+// SpaceUsage 同步空间占用统计（PruneBlobs 顺带算出，供界面区分「整盘配额」与「同步数据」）。
+type SpaceUsage struct {
+	Objects    int   `json:"objects"`    // 现存对象数（回收后）
+	LiveBytes  int64 `json:"liveBytes"`  // 仍被引用的 blob 字节数
+	Removed    int   `json:"removed"`    // 本轮删除的旧版本数量
+	FreedBytes int64 `json:"freedBytes"` // 本轮删除的字节数
+	Skipped    int   `json:"skipped"`    // 处于保护期、本轮未回收的对象数
+}
+
+// PruneBlobs 回收不再被引用的 blob（内容寻址对象）。
+//
+// blob 路径是内容哈希，改内容/删文件都只会新增对象，旧对象没人删——持续编辑大文件会把空间撑到
+// 几十倍（2026-12-08 现场：1.8 MB 的 MEMORY.md 攒了 36 个版本、63 MB）。live 由调用方按快照给出。
+//
+// minAge 内的对象一律保留：上传是「先 PutBlob 再 AppendOps」（见 file_sync_remote.go），两者之间
+// 存在「对象已写、还没有 op 指向它」的窗口，别台设备此时回收会删掉正在上传的内容。
+func (s *Space) PruneBlobs(ctx context.Context, live map[string]bool, minAge time.Duration) (SpaceUsage, error) {
+	var usage SpaceUsage
+	prefix := s.path("blobs") + "/"
+	objects, err := s.store.List(ctx, prefix)
+	if err != nil {
+		if isNotFound(err) {
+			return usage, nil
+		}
+		return usage, err
+	}
+	now := time.Now()
+	for _, obj := range objects {
+		hash := strings.TrimPrefix(obj.Path, prefix)
+		if hash == "" || strings.Contains(hash, "/") {
+			continue // 只处理 blobs/<hash> 这一层
+		}
+		if live[hash] {
+			usage.Objects++
+			usage.LiveBytes += obj.Size
+			continue
+		}
+		if !obj.ModTime.IsZero() && now.Sub(obj.ModTime) < minAge {
+			usage.Objects++
+			usage.Skipped++
+			continue
+		}
+		if err := s.store.Delete(ctx, obj.Path); err != nil && !isNotFound(err) {
+			return usage, err
+		}
+		usage.Removed++
+		usage.FreedBytes += obj.Size
+	}
+	return usage, nil
+}
+
 // CopyObjects 把 src 前缀下的对象复制到 dst，用于换后端时迁移 SyncSpace。
 func CopyObjects(ctx context.Context, src, dst ObjectStore, prefix string) (int, error) {
 	objects, err := src.List(ctx, prefix)

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestProvider(t *testing.T) (*FakeProvider, ObjectStore) {
@@ -224,5 +226,61 @@ func TestTokenSetStringRedacts(t *testing.T) {
 	}
 	if _, err := json.Marshal(token); err == nil {
 		t.Fatal("TokenSet must refuse JSON serialization")
+	}
+}
+
+// TestSpacePruneBlobs 回收不被快照引用的旧 blob：存活集保留、孤儿删除、保护期内跳过。
+func TestSpacePruneBlobs(t *testing.T) {
+	_, store := newTestProvider(t)
+	sp := newTestSpace(t, store, "dev-a", 1000)
+	ctx := context.Background()
+
+	keep1, err := sp.PutBlob(ctx, []byte("live-1"))
+	if err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	keep2, err := sp.PutBlob(ctx, []byte("live-2"))
+	if err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	drop1, err := sp.PutBlob(ctx, []byte("old-1"))
+	if err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	if _, err := sp.PutBlob(ctx, []byte("old-2")); err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+
+	live := map[string]bool{keep1: true, keep2: true}
+	usage, err := sp.PruneBlobs(ctx, live, 0)
+	if err != nil {
+		t.Fatalf("PruneBlobs: %v", err)
+	}
+	if usage.Removed != 2 || usage.Objects != 2 || usage.Skipped != 0 {
+		t.Fatalf("usage = %+v，期望删除 2、留存 2", usage)
+	}
+	if usage.FreedBytes != int64(len("old-1")+len("old-2")) {
+		t.Fatalf("FreedBytes = %d", usage.FreedBytes)
+	}
+	if usage.LiveBytes != int64(len("live-1")+len("live-2")) {
+		t.Fatalf("LiveBytes = %d", usage.LiveBytes)
+	}
+	if _, err := sp.GetBlob(ctx, keep1); err != nil {
+		t.Fatalf("存活 blob 必须保留: %v", err)
+	}
+	if _, err := sp.GetBlob(ctx, drop1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("孤儿 blob 应已删除，err = %v", err)
+	}
+
+	// 保护期：刚写入（还没被 op 引用）的对象不回收——上传是「先 PutBlob 再 AppendOps」。
+	if _, err := sp.PutBlob(ctx, []byte("fresh")); err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	usage, err = sp.PruneBlobs(ctx, live, time.Hour)
+	if err != nil {
+		t.Fatalf("PruneBlobs: %v", err)
+	}
+	if usage.Removed != 0 || usage.Skipped != 1 {
+		t.Fatalf("保护期内不应删除：%+v", usage)
 	}
 }

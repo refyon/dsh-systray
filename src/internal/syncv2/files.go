@@ -128,6 +128,19 @@ func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
 	return snap
 }
 
+// LiveBlobs 当前快照仍在引用的 blob 集合（供 Space.PruneBlobs 判断哪些旧版本可以回收）。
+func LiveBlobs(ops []cloudsync.Op) map[string]bool {
+	snap := SnapshotFromOps(ops)
+	live := make(map[string]bool, len(snap.Files))
+	for _, f := range snap.Files {
+		if f.Deleted || f.SHA256 == "" {
+			continue
+		}
+		live[f.SHA256] = true
+	}
+	return live
+}
+
 // PlanFileActions 计算远端与本地之间的创建/上传/下载/删除动作。
 func PlanFileActions(localEntries []FileLocalEntry, localFiles []FileLocalFile, snap FileSnapshot) []FileAction {
 	remoteIDs := make(map[string]bool, len(snap.Entries))

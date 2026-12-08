@@ -48,6 +48,25 @@ func TestSnapshotFromOpsRepairsMissingEntry(t *testing.T) {
 	}
 }
 
+func TestLiveBlobsIgnoresDeletedAndEmpty(t *testing.T) {
+	blobA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	blobB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	ops := []cloudsync.Op{
+		{OpID: "1", HLC: cloudsync.HLC{Wall: 1000, Device: "dev-a"}, Type: cloudsync.OpAddEntry, EntryID: "e1", Name: "a.txt", Kind: cloudsync.EntryKindFile},
+		{OpID: "2", HLC: cloudsync.HLC{Wall: 1100, Device: "dev-a"}, Type: cloudsync.OpPutFile, EntryID: "e1", RelPath: "a.txt", Blob: blobA, Size: 5},
+		{OpID: "3", HLC: cloudsync.HLC{Wall: 1200, Device: "dev-a"}, Type: cloudsync.OpPutFile, EntryID: "e1", RelPath: "a.txt", Blob: blobB, Size: 6},
+	}
+	live := LiveBlobs(ops)
+	if !live[blobB] || live[blobA] {
+		t.Fatalf("只应保留最新 blob：%v", live)
+	}
+
+	ops = append(ops, cloudsync.Op{OpID: "4", HLC: cloudsync.HLC{Wall: 1300, Device: "dev-a"}, Type: cloudsync.OpRemoveFile, EntryID: "e1", RelPath: "a.txt"})
+	if live := LiveBlobs(ops); len(live) != 0 {
+		t.Fatalf("删除后不应残留存活 blob：%v", live)
+	}
+}
+
 func TestPlanFileActionsDownloadAndCreate(t *testing.T) {
 	snap := SnapshotFromOps(fileOps())
 	actions := PlanFileActions(nil, nil, snap)

@@ -805,12 +805,23 @@ func collectBaselineOps() []accountOp {
 		if !isOnlinePluginSource(row.Source) {
 			continue
 		}
-		action := "update"
-		if row.Version == "" {
-			action = "install"
-		}
-		val := pluginOpValue{Action: action, Spec: portablePluginSpec(row.Spec), Source: row.Source, Version: row.Version}
 		for _, profile := range syncedProfilesOf(row.Profile) {
+			dir, ok := profileDirForEnv(profile)
+			if !ok {
+				continue
+			}
+			// 版本按环境读：合并行（同名同 spec）的 Version 取的是第一个目录，desktop 排在 web 之前，
+			// 直接复用会把 desktop 的版本当成 web 的（2026-10-16 现场，见 pluginRowValueInProfile）。
+			scoped := pluginRowValueInProfile(row, profile)
+			spec := portablePluginSpec(row.Spec)
+			if pinned, ok := pinnedPluginSpec(dir, row.Name, spec); ok {
+				spec = pinned // git 来源锁 commit，避免记录随 HEAD 漂移（见 pinnedPluginSpec）
+			}
+			action := "update"
+			if scoped.Version == "" {
+				action = "install"
+			}
+			val := pluginOpValue{Action: action, Spec: spec, Source: row.Source, Version: scoped.Version}
 			appendOp(accountPluginKeyFor(profile, row.Name), val) // 每个环境一条记录（键含 profile）
 		}
 	}

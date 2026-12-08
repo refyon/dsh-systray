@@ -10,11 +10,14 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
 	"sync"
+	"time"
 )
 
 // webProfileDir 定位 web profile 目录。
@@ -149,13 +152,102 @@ func applyPluginOp(profile, name string, v pluginOpValue) error {
 	if source, _, _ := classifyPluginSpec(spec); source == "github" && ghAuthToken() != "" {
 		ensureGitHubPrivateRepoCreds()
 	}
-	if err := installPluginIntoProfile(dir, profile, name, pluginDepArg(name, spec)); err != nil {
+	dep := pluginDepArg(name, spec)
+	if err := installPluginIntoProfile(dir, profile, name, dep); err != nil {
 		return err
 	}
 	if exact != "" {
 		return verifyInstalledTargetVersion(dir, name, exact)
 	}
+	if pin := pinnedGitCommitOf(spec); pin != "" && gitDepVerifiable(dep) {
+		return verifyInstalledGitRef(dir, name, pin)
+	}
 	return nil
+}
+
+// gitDepVerifiable 该依赖参数是按 git 装的、能查到解析到的 commit。
+// 中转 tarball 地址（<host>/p/<owner>/<repo>/tar.gz/<sha>）装出来的 lockfile 条目里没有 commit，
+// 校验不了就不校验（不能因为「查不到」把本来装成功的变更回退掉）。
+func gitDepVerifiable(dep string) bool {
+	return !mirrorTarballURLRe.MatchString(strings.TrimSpace(dep))
+}
+
+// pluginPendingTarget 一条待应用的插件同步记录（值已解析；Raw 用于回写基线）。
+type pluginPendingTarget struct {
+	Key   string
+	Name  string
+	Value pluginOpValue
+	Raw   json.RawMessage
+}
+
+// applyPluginGroupWithRetry 把同一环境的多条插件变更合并成一次安装（一次停服/重启）。
+//
+// 逐条安装会把「一条插件变更 = 两个 profile 键」放大成几十秒内反复重启服务
+// （2026-12-08 现场：5 项同步改动 → 5 次停服重启）；合并后每个环境只停一次、只校验一次。
+// 网络瞬断按 applyRetryDelays 退避重试，非网络原因（版本不存在、入口预检失败）直接失败。
+func applyPluginGroupWithRetry(ctx context.Context, profile string, items []pluginPendingTarget, notify func(string, float64), pct float64) error {
+	dir, ok := pluginProfileDir(profile)
+	if !ok {
+		return fmt.Errorf("未找到 %s profile 目录，无法同步插件", profile)
+	}
+	var targets []pluginInstallTarget
+	for _, it := range items {
+		spec, exact, skip := pluginApplySpec(dir, it.Name, it.Value)
+		if skip {
+			continue // 版本维度已达标、记录 spec 又自相矛盾：本次无需改动（见 pluginApplySpec）
+		}
+		if spec == "" {
+			return fmt.Errorf("插件 %s 缺少 spec/version，无法安装", it.Name)
+		}
+		if source, _, _ := classifyPluginSpec(spec); source == "github" && ghAuthToken() != "" {
+			ensureGitHubPrivateRepoCreds()
+		}
+		targets = append(targets, pluginInstallTarget{
+			Name: it.Name, Dep: pluginDepArg(it.Name, spec), Exact: exact, Commit: pinnedGitCommitOf(spec),
+		})
+	}
+	if len(targets) == 0 {
+		logInfo("account", "同步的插件变更本机已满足，跳过安装：%s（%s）", pluginPendingNames(items), profile)
+		return nil
+	}
+	var lastErr error
+	for i, wait := range applyRetryDelays {
+		if wait > 0 {
+			notify(fmt.Sprintf(T("网络异常，%d 秒后重试（第 %d 次）…"), int(wait.Seconds()), i+1), pct)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		err := installPluginsIntoProfileBatch(dir, profile, targets)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isTransientNetworkError(err) {
+			return err
+		}
+		logWarn("account", "插件批量安装网络异常，准备重试: %v", err)
+	}
+	return lastErr
+}
+
+// pluginPendingNames 待应用插件名的顿号串（日志/进度文案）。
+func pluginPendingNames(items []pluginPendingTarget) string {
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, it.Name)
+	}
+	return strings.Join(names, "、")
+}
+
+// pluginGroupLabel 一组插件变更的界面名（与 accountApplyLabel 同口径标注环境）。
+func pluginGroupLabel(profile string, items []pluginPendingTarget) string {
+	if profile == accountPluginProfile {
+		return T("插件") + " " + pluginPendingNames(items)
+	}
+	return T("插件") + " " + pluginPendingNames(items) + "（" + profile + "）"
 }
 
 // pluginApplySpec 本次应用要安装的依赖 spec；exact 非空表示走了「按精确目标版本安装」；
@@ -199,6 +291,19 @@ func verifyInstalledTargetVersion(dir, name, target string) error {
 		return nil
 	}
 	return fmt.Errorf("插件 %s 安装后版本为 %s，未达到账号目标 %s", name, orDash(got), target)
+}
+
+// verifyInstalledGitRef 固定 commit 记录的装后校验：本机解析到的 commit 必须就是记录里的那个。
+// 查不到解析结果（lockfile 缺失等）按失败处理——无法确认就等于没装到目标。
+func verifyInstalledGitRef(dir, pkgName, want string) error {
+	_, got := pluginInstalledGitRef(dir, pkgName)
+	if got == "" {
+		return fmt.Errorf("插件 %s 的 git 解析结果缺失，无法确认是否装到目标 commit %s", pkgName, want)
+	}
+	if strings.HasPrefix(got, want) || strings.HasPrefix(want, got) {
+		return nil
+	}
+	return fmt.Errorf("插件 %s 安装后 commit 为 %s，未达到账号目标 %s", pkgName, got, want)
 }
 
 // stopServiceForProfileChange 改 profile 前的停服动作（测试可替换，见 installPluginIntoProfile）。
@@ -264,6 +369,120 @@ func installPluginIntoProfile(dir, profile, name, dep string) error {
 	cleanupPluginProfileSnapshot(dir)
 	notePluginInstalled(profile, name, wasInstalled)
 	return nil
+}
+
+// pluginInstallTarget 批量安装里的一条目标：依赖参数已由 pluginApplySpec 解析好。
+type pluginInstallTarget struct {
+	Name   string
+	Dep    string
+	Exact  string // npm 精确版本，非空则装后校验
+	Commit string // git 固定 commit，非空则装后校验
+}
+
+// installPluginsIntoProfileBatch 一次 pnpm add 装多个插件、一次停服/重启校验，任一步失败整体回退。
+//
+// 安全语义与 installPluginIntoProfile 相同（快照 → pnpm → 登记激活 + 入口预检 → 装后校验 →
+// 启动校验 → 失败回退 / 成功提升 LKG），区别只是把同一环境的多条变更合并成一次 pnpm 与一次重启：
+// 逐条装会把「一条插件变更 = 两个 profile 键」放大成几十秒内反复重启服务
+// （2026-12-08 现场：5 项同步改动 → 5 次停服重启）。
+func installPluginsIntoProfileBatch(dir, profile string, targets []pluginInstallTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	handlesService := serviceHandlesProfile(profile)
+	if handlesService {
+		stopServiceForProfileChange()
+	}
+	wasInstalled := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		wasInstalled[t.Name] = installedPluginVersion(dir, t.Name) != ""
+	}
+	hadNM := snapshotPluginProfile(dir)
+	rollback := func(reason string) error {
+		restorePluginProfileSnapshot(dir, hadNM)
+		if handlesService {
+			restartServiceAfterProfileChange()
+		}
+		return errors.New(reason)
+	}
+
+	deps := make([]string, 0, len(targets))
+	for _, t := range targets {
+		deps = append(deps, t.Dep)
+	}
+	names := pluginTargetNames(targets)
+	if err := runProfileCmd(dir, pnpmCmd(), append([]string{"add"}, deps...)...); err != nil {
+		// 中转地址不可用（401/网络）时回到 GitHub 原点整批重试一次：中转只是加速通道。
+		if alts, ok := mirrorOriginDeps(deps); ok {
+			logWarn("account", "插件 %s 经中转地址安装失败，回退 GitHub 原点重试：%v", names, err)
+			if rerr := runProfileCmd(dir, pnpmCmd(), append([]string{"add"}, alts...)...); rerr == nil {
+				err = nil
+			} else {
+				err = fmt.Errorf("%v；回退 GitHub 原点仍失败：%v", err, rerr)
+			}
+		}
+		if err != nil {
+			return rollback(fmt.Sprintf("安装 %s 失败：%v", names, err))
+		}
+	}
+	for _, t := range targets {
+		if err := activateSyncedPlugin(dir, t.Name); err != nil {
+			return rollback(fmt.Sprintf("%s %v，已回退", t.Name, err))
+		}
+	}
+	for _, t := range targets {
+		if t.Exact != "" {
+			if err := verifyInstalledTargetVersion(dir, t.Name, t.Exact); err != nil {
+				return rollback(err.Error())
+			}
+		}
+		if t.Commit != "" && gitDepVerifiable(t.Dep) {
+			if err := verifyInstalledGitRef(dir, t.Name, t.Commit); err != nil {
+				return rollback(err.Error())
+			}
+		}
+	}
+	if !handlesService {
+		log.Printf("[sync] %s：跳过重启校验（该环境的加载由用户侧客户端负责），改动重启后生效", profile)
+		cleanupPluginProfileSnapshot(dir)
+		for _, t := range targets {
+			notePluginInstalled(profile, t.Name, wasInstalled[t.Name])
+		}
+		return nil
+	}
+	if ok, why := serverVerifyReason(); !ok {
+		return rollback(fmt.Sprintf("更新后服务未能通过启动校验，已回退：%s", why))
+	}
+	promoteProfileLkg(dir)
+	cleanupPluginProfileSnapshot(dir)
+	for _, t := range targets {
+		notePluginInstalled(profile, t.Name, wasInstalled[t.Name])
+	}
+	return nil
+}
+
+// mirrorOriginDeps 把中转 tarball 依赖逐条还原成 GitHub 原点（其它形态原样保留）。
+func mirrorOriginDeps(deps []string) ([]string, bool) {
+	out := make([]string, 0, len(deps))
+	found := false
+	for _, d := range deps {
+		if alt, ok := mirrorOriginArg(d); ok {
+			out = append(out, alt)
+			found = true
+			continue
+		}
+		out = append(out, d)
+	}
+	return out, found
+}
+
+// pluginTargetNames 批量安装目标的展示名（日志与失败文案用）。
+func pluginTargetNames(targets []pluginInstallTarget) string {
+	names := make([]string, 0, len(targets))
+	for _, t := range targets {
+		names = append(names, t.Name)
+	}
+	return strings.Join(names, "、")
 }
 
 // notePluginInstalled 安装成功后的台账登记：只有「包此前不在」才算新的安装事件

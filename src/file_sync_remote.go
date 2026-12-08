@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"sort"
+	"time"
 
 	"dsh-systray/internal/cloudsync"
 	"dsh-systray/internal/syncv2"
@@ -206,6 +207,24 @@ func (r *v2FileRemote) DeleteObject(ctx context.Context, entryID, relPath string
 		return fileQuota{}, fileSyncV2Error(err)
 	}
 	return fileSyncQuotaFromStatus(r.mgr.Status()), nil
+}
+
+// PruneBlobs 回收远端不再被引用的历史 blob：v2 空间按内容寻址存文件，改内容/删条目都只追加 op，
+// 旧对象没人删——持续编辑大文件会把空间撑到实际内容的几十倍（见 Space.PruneBlobs）。
+func (r *v2FileRemote) PruneBlobs(ctx context.Context, minAge time.Duration) (cloudsync.SpaceUsage, error) {
+	space, err := r.mgr.Space(ctx)
+	if err != nil {
+		return cloudsync.SpaceUsage{}, fileSyncV2Error(err)
+	}
+	ops, err := space.LoadOps(ctx)
+	if err != nil {
+		return cloudsync.SpaceUsage{}, fileSyncV2Error(err)
+	}
+	usage, err := space.PruneBlobs(ctx, syncv2.LiveBlobs(ops), minAge)
+	if err != nil {
+		return usage, fileSyncV2Error(err)
+	}
+	return usage, nil
 }
 
 func fileSyncQuotaFromStatus(st syncv2.Status) fileQuota {

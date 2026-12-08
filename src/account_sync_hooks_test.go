@@ -238,6 +238,44 @@ func TestCollectBaselineOpsPerProfile(t *testing.T) {
 	}
 }
 
+// TestCollectBaselineOpsPerProfileVersionAndPin 基线里的版本必须按环境读（合并行取的是第一个目录，
+// desktop 排在 web 之前），git 来源还要锁到各环境自己解析出的 commit——否则记录随 HEAD/环境漂移，
+// 别的设备会反复看到「远端更新需重启生效」（2026-12-08 现场）。
+func TestCollectBaselineOpsPerProfileVersionAndPin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("DSH_HOME", home)
+	spec := "git+https://github.com/o/r.git"
+	writeTestProfile(t, home, "web", map[string]string{"pkg-git": spec}, map[string]string{"pkg-git": "2.1.1"})
+	writeTestProfile(t, home, "desktop", map[string]string{"pkg-git": spec}, map[string]string{"pkg-git": "1.5.1"})
+	shaWeb := strings.Repeat("a", 40)
+	shaDesktop := strings.Repeat("b", 40)
+	writeGitLockfile(t, filepath.Join(home, "profiles", "web"), "pkg-git", "o/r", shaWeb)
+	writeGitLockfile(t, filepath.Join(home, "profiles", "desktop"), "pkg-git", "o/r", shaDesktop)
+
+	got := map[string]pluginOpValue{}
+	for _, op := range collectBaselineOps() {
+		if !strings.HasPrefix(op.Key, "plugin:") {
+			continue
+		}
+		var v pluginOpValue
+		if err := json.Unmarshal(op.Value, &v); err != nil {
+			t.Fatalf("解析 %s 失败: %v", op.Key, err)
+		}
+		got[op.Key] = v
+	}
+	web, ok := got["plugin:web:pkg-git"]
+	if !ok {
+		t.Fatalf("缺少 web 键：%v", got)
+	}
+	desk := got["plugin:desktop:pkg-git"]
+	if web.Version != "2.1.1" || desk.Version != "1.5.1" {
+		t.Fatalf("版本必须按环境读：web=%q desktop=%q", web.Version, desk.Version)
+	}
+	if web.Spec != "github:o/r#"+shaWeb || desk.Spec != "github:o/r#"+shaDesktop {
+		t.Fatalf("git 来源应锁各自的 commit：web=%q desktop=%q", web.Spec, desk.Spec)
+	}
+}
+
 // ---------- Harness 版本埋点 ----------
 
 func TestReportHarnessVersionIfChanged(t *testing.T) {

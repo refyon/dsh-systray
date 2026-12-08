@@ -66,6 +66,30 @@ func portablePluginSpec(spec string) string {
 	return s
 }
 
+// pinnedPluginSpec 把 git 来源的依赖声明锁到本机已解析的 commit（github:owner/repo#<sha>）。
+//
+// 为什么必须锁：`pnpm add <repo>` 装的是 HEAD，而记录只写仓库 URL 时，两台机器、两个时间点装出来
+// 的内容不同；记录里的 version 只是装机那一刻的包版本，应用时照装 HEAD 根本达不到它——「应用成功」
+// 之后本机与记录仍不一致，下一轮同步又把它回写成新记录，对别的设备就是一次全新的远端更新
+// （2026-12-08 现场：web 装 2.1.1、记录仍 1.5.1；21 分钟内 7 次安装、5 次停服重启）。
+// 锁 commit 后记录是幂等的：装的就是那个 commit，多设备最终必然一致。
+func pinnedPluginSpec(dir, pkgName, spec string) (string, bool) {
+	if source, _, _ := classifyPluginSpec(spec); source != "github" {
+		return "", false
+	}
+	repo, commit := pluginInstalledGitRef(dir, pkgName)
+	if repo == "" || commit == "" {
+		return "", false
+	}
+	return "github:" + repo + "#" + commit, true
+}
+
+// pinnedGitCommitOf 记录里固定下来的 commit（github:owner/repo#<sha> 或 …repo.git#<sha>），无则空。
+func pinnedGitCommitOf(spec string) string {
+	_, pin := splitGitPinSpec(spec)
+	return pin
+}
+
 // accountSyncKick 触发一次异步上报：不阻塞调用方；失败只记录状态，由后台重试。
 func accountSyncKick() {
 	accountMu.Lock()
@@ -449,7 +473,13 @@ func formatAccountTime(ts int64) string {
 // accountReportReconciledPlugin 登记一条对账补报（入队 + 立刻试上报；失败留队列由后台重试）。
 // 键按插件所属 profile 生成：桌面端环境的记录不会覆盖 web 环境的同名插件。
 func accountReportReconciledPlugin(lp accountLocalPlugin, action, why string) {
-	val := pluginOpValue{Action: action, Spec: portablePluginSpec(lp.Spec), Source: lp.Source, Version: lp.Version}
+	spec := portablePluginSpec(lp.Spec)
+	if dir, ok := profileDirForEnv(lp.Profile); ok {
+		if pinned, ok := pinnedPluginSpec(dir, lp.Name, spec); ok {
+			spec = pinned // git 来源锁 commit（见 pinnedPluginSpec）
+		}
+	}
+	val := pluginOpValue{Action: action, Spec: spec, Source: lp.Source, Version: lp.Version}
 	if err := accountEnqueueOp(accountPluginKeyFor(lp.Profile, lp.Name), val); err != nil {
 		logWarn("account", "插件对账补报登记失败 %s: %v", lp.Name, err)
 		return
@@ -535,7 +565,15 @@ func reportPluginBatchChanges(tasks []*pluginOpTask) {
 			profiles = []string{accountPluginProfile}
 		}
 		for _, profile := range profiles {
-			if err := accountEnqueueOp(accountPluginKeyFor(profile, t.name), val); err != nil {
+			rec := val
+			// git 来源按环境锁 commit：同一条变更在两个环境装的可能是不同 HEAD，锁死后记录才幂等
+			// （见 pinnedPluginSpec；逐环境读是因为两个环境的解析结果可能不同）。
+			if dir, ok := profileDirForEnv(profile); ok {
+				if pinned, ok := pinnedPluginSpec(dir, t.name, rec.Spec); ok {
+					rec.Spec = pinned
+				}
+			}
+			if err := accountEnqueueOp(accountPluginKeyFor(profile, t.name), rec); err != nil {
 				continue
 			}
 			// 安装时刻台账：托盘内的安装/卸载与同步应用同口径（见 plugin_install_times.go）。

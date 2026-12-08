@@ -477,7 +477,8 @@ const I18N_DYN = {
   "打开": "Open",
   "重命名": "Rename",
   "{0} 个文件": "{0} file(s)",
-  "已用 {0} / 共 {1} · 剩余 {2}": "Using {0} of {1} · {2} left",
+  "网盘已用 {0} / 共 {1} · 剩余 {2}": "Drive: using {0} of {1} · {2} left",
+  "同步空间 {0}（{1} 个对象）": "Sync space {0} ({1} objects)",
   "正在读取容量…": "Reading capacity…",
   "共 {0} 项：{1}{2}": "{0} item(s): {1}{2}",
   "可用容量不足": "Not enough space",
@@ -3946,8 +3947,16 @@ function renderFilesCard(st, opts) {
       fill.className = "files-fill" + (pct >= 1 ? " is-danger" : pct >= 0.8 ? " is-warn" : "");
     }
     $("files-capacity-text").textContent = limit > 0
-      ? fmt("已用 {0} / 共 {1} · 剩余 {2}", filesFmtSize(used), filesFmtSize(limit), filesFmtSize(Math.max(0, limit - used)))
+      ? fmt("网盘已用 {0} / 共 {1} · 剩余 {2}", filesFmtSize(used), filesFmtSize(limit), filesFmtSize(Math.max(0, limit - used)))
       : tr("正在读取容量…");
+    // 整盘配额与「同步数据」不是一回事（网盘里还有别的文件）：单独一行显示本空间占用，
+    // 免得用户把整盘用量当成同步占用（对齐 v2 内容寻址空间，见 account_files.go 的 blob 回收）。
+    const spaceSub = $("files-capacity-sub");
+    if (spaceSub) {
+      const so = Number(st.spaceObjects) || 0;
+      spaceSub.classList.toggle("hidden", so === 0);
+      spaceSub.textContent = so > 0 ? fmt("同步空间 {0}（{1} 个对象）", filesFmtSize(Number(st.spaceUsed) || 0), so) : "";
+    }
   }
 
   // 待应用块
