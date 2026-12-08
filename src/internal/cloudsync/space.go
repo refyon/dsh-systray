@@ -29,6 +29,12 @@ const (
 	opFetchConcurrency = 12
 	// opSegmentMaxBytes 压实后单个段的目标上限：LoadOps 读单段的上限是 16 MB，留足余量。
 	opSegmentMaxBytes = 4 << 20
+	// FileChunkSize / FileChunkThreshold 大文件分块的块大小与启用阈值。
+	// 超过阈值的文件按块上传：失败只需重传单块、可并发、跨版本相同内容的块自动复用。
+	FileChunkSize      = 8 << 20
+	FileChunkThreshold = 16 << 20
+	// chunkTransferConcurrency 分块上传/下载的并发数。
+	chunkTransferConcurrency = 4
 )
 
 // diskOpCache 本地操作日志缓存：路径 → 段内容（段文件不可变，按 etag/size/mtime 校验复用）。
@@ -758,4 +764,95 @@ func splitOpsBySize(ops []Op, maxBytes int) [][]Op {
 		out = append(out, cur)
 	}
 	return out
+}
+
+// PutBlobChunked 把大文件切成固定大小的块并发上传，返回块摘要（按顺序）。
+//
+// 为什么分块：整文件上传在弱网下失败一次就要重传全部，且单请求要等一整段传输；分块后每块
+// 独立可重试、可并发，相同内容的块（未改动的部分/多台设备的同一文件）只存一份。
+func (s *Space) PutBlobChunked(ctx context.Context, data []byte, chunkSize int) ([]string, error) {
+	if chunkSize <= 0 {
+		chunkSize = FileChunkSize
+	}
+	total := (len(data) + chunkSize - 1) / chunkSize
+	if total <= 1 {
+		hash, err := s.PutBlobFresh(ctx, data)
+		if err != nil {
+			return nil, err
+		}
+		return []string{hash}, nil
+	}
+	chunks := make([]string, total)
+	var mu sync.Mutex
+	var firstErr error
+	sem := make(chan struct{}, chunkTransferConcurrency)
+	var wg sync.WaitGroup
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			start := i * chunkSize
+			end := start + chunkSize
+			if end > len(data) {
+				end = len(data)
+			}
+			hash, err := s.PutBlobFresh(ctx, data[start:end])
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			chunks[i] = hash
+		}(i)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return chunks, nil
+}
+
+// GetBlobChunked 按块摘要并发取回并拼接，最后按整文件摘要校验。
+func (s *Space) GetBlobChunked(ctx context.Context, sha string, chunks []string) ([]byte, error) {
+	if len(chunks) == 0 {
+		return nil, fmt.Errorf("%w: empty chunk list", ErrInvalidInput)
+	}
+	parts := make([][]byte, len(chunks))
+	var mu sync.Mutex
+	var firstErr error
+	sem := make(chan struct{}, chunkTransferConcurrency)
+	var wg sync.WaitGroup
+	for i, chunk := range chunks {
+		wg.Add(1)
+		go func(i int, chunk string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			data, err := s.GetBlob(ctx, chunk) // 每块按自己的摘要校验
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			parts[i] = data
+		}(i, chunk)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	out := bytes.Join(parts, nil)
+	sum := sha256.Sum256(out)
+	if got := hex.EncodeToString(sum[:]); got != sha {
+		return nil, fmt.Errorf("%w: assembled file hash mismatch (got %s)", ErrInvalidInput, got)
+	}
+	return out, nil
 }

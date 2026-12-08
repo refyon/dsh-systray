@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log"
 	"sort"
@@ -145,7 +147,7 @@ func (r *v2FileRemote) Sync(ctx context.Context, req fileSyncRequest) (fileSyncR
 		resp.Actions = append(resp.Actions, fileSyncAction{
 			Kind: a.Kind, EntryID: a.EntryID, Name: a.Name, EntryKind: a.EntryKind,
 			OriginDevice: a.OriginDevice, SourcePath: a.SourcePath, RelPath: a.RelPath,
-			Size: a.Size, Sha256: a.SHA256, Mtime: a.MTime, Rev: a.Rev,
+			Size: a.Size, Sha256: a.SHA256, Mtime: a.MTime, Rev: a.Rev, Chunks: a.Chunks,
 		})
 	}
 	return resp, nil
@@ -156,18 +158,34 @@ func (r *v2FileRemote) Upload(ctx context.Context, entryID, relPath string, data
 	if err != nil {
 		return fileUploadResponse{}, fileSyncV2Error(err)
 	}
-	hash, err := space.PutBlobFresh(ctx, data)
-	if err != nil {
-		return fileUploadResponse{}, fileSyncV2Error(err)
-	}
-	if sha != "" && hash != sha {
-		return fileUploadResponse{}, errors.New("文件摘要不一致")
+	// 大文件分块上传：每块独立（可重试、可并发），相同内容的块跨版本/跨设备只存一份。
+	var chunks []string
+	contentHash := sha
+	if len(data) > cloudsync.FileChunkThreshold {
+		chunks, err = space.PutBlobChunked(ctx, data, cloudsync.FileChunkSize)
+		if err != nil {
+			return fileUploadResponse{}, fileSyncV2Error(err)
+		}
+		if contentHash == "" {
+			sum := sha256.Sum256(data)
+			contentHash = hex.EncodeToString(sum[:])
+		}
+	} else {
+		hash, err := space.PutBlobFresh(ctx, data)
+		if err != nil {
+			return fileUploadResponse{}, fileSyncV2Error(err)
+		}
+		if sha != "" && hash != sha {
+			return fileUploadResponse{}, errors.New("文件摘要不一致")
+		}
+		contentHash = hash
 	}
 	op := space.NewOp(cloudsync.OpPutFile, entryID)
 	op.RelPath = relPath
-	op.Blob = hash
+	op.Blob = contentHash
 	op.Size = int64(len(data))
 	op.MTime = mtime
+	op.Chunks = chunks
 	if err := space.AppendOps(ctx, []cloudsync.Op{op}); err != nil {
 		return fileUploadResponse{}, fileSyncV2Error(err)
 	}
@@ -189,7 +207,25 @@ func (r *v2FileRemote) Download(ctx context.Context, entryID, relPath string) ([
 	if !ok || f.Deleted || f.SHA256 == "" {
 		return nil, fileSyncV2Error(cloudsync.ErrNotFound)
 	}
-	data, err := space.GetBlob(ctx, f.SHA256)
+	var data []byte
+	if len(f.Chunks) > 0 {
+		data, err = space.GetBlobChunked(ctx, f.SHA256, f.Chunks)
+	} else {
+		data, err = space.GetBlob(ctx, f.SHA256)
+	}
+	if err != nil {
+		return nil, fileSyncV2Error(err)
+	}
+	return data, nil
+}
+
+// DownloadChunks 按块摘要取回并拼接（大文件快路径：对账动作里带着块列表，不必再读 op-log）。
+func (r *v2FileRemote) DownloadChunks(ctx context.Context, sha string, chunks []string) ([]byte, error) {
+	space, err := r.mgr.Space(ctx)
+	if err != nil {
+		return nil, fileSyncV2Error(err)
+	}
+	data, err := space.GetBlobChunked(ctx, sha, chunks)
 	if err != nil {
 		return nil, fileSyncV2Error(err)
 	}

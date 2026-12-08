@@ -36,6 +36,9 @@ type Op struct {
 	Blob       string `json:"blob,omitempty"`
 	Size       int64  `json:"size,omitempty"`
 	MTime      int64  `json:"mtime,omitempty"`
+	// Chunks 大文件的分块摘要（按顺序）。非空时文件内容不在 blobs/<Blob>，而是由这些块拼成；
+	// Blob 仍是整文件摘要，比较/寻址语义不变。
+	Chunks []string `json:"chunks,omitempty"`
 }
 
 func (o Op) Validate() error {
@@ -74,6 +77,11 @@ func (o Op) Validate() error {
 		}
 		if !validBlobHash(o.Blob) {
 			return fmt.Errorf("%w: invalid blob hash", ErrInvalidInput)
+		}
+		for _, chunk := range o.Chunks {
+			if !validBlobHash(chunk) {
+				return fmt.Errorf("%w: invalid chunk hash", ErrInvalidInput)
+			}
 		}
 	case OpRemoveFile:
 		if err := validateRelPath(o.RelPath); err != nil {

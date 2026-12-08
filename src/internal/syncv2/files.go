@@ -18,11 +18,13 @@ type FileEntryMeta struct {
 }
 
 type FileBlobMeta struct {
-	EntryID   string
-	RelPath   string
-	SHA256    string
-	Size      int64
-	MTime     int64
+	EntryID string
+	RelPath string
+	SHA256  string
+	Size    int64
+	MTime   int64
+	// Chunks 大文件的分块摘要（按顺序）；非空时内容由这些块拼成，SHA256 仍是整文件摘要。
+	Chunks    []string
 	UpdatedAt int64
 	Deleted   bool
 }
@@ -62,6 +64,8 @@ type FileAction struct {
 	Size         int64
 	MTime        int64
 	Rev          int64
+	// Chunks 大文件分块摘要（下载时按它拼装；普通文件为空）
+	Chunks []string
 }
 
 func fileKey(entryID, rel string) string { return entryID + "\x00" + rel }
@@ -114,7 +118,7 @@ func SnapshotFromOps(ops []cloudsync.Op) FileSnapshot {
 			}
 			snap.Files[fileKey(op.EntryID, op.RelPath)] = FileBlobMeta{
 				EntryID: op.EntryID, RelPath: op.RelPath, SHA256: op.Blob,
-				Size: op.Size, MTime: op.MTime, UpdatedAt: op.HLC.Wall,
+				Size: op.Size, MTime: op.MTime, Chunks: op.Chunks, UpdatedAt: op.HLC.Wall,
 			}
 		case cloudsync.OpRemoveFile:
 			if _, ok := snap.Entries[op.EntryID]; !ok {
@@ -143,6 +147,9 @@ func LiveBlobs(ops []cloudsync.Op) map[string]bool {
 			continue
 		}
 		live[f.SHA256] = true
+		for _, chunk := range f.Chunks {
+			live[chunk] = true // 分块对象也要算存活，否则回收会把它们删掉
+		}
 	}
 	return live
 }
@@ -237,6 +244,7 @@ func downloadAction(remote FileBlobMeta) FileAction {
 	return FileAction{
 		Kind: "download", EntryID: remote.EntryID, RelPath: remote.RelPath,
 		SHA256: remote.SHA256, Size: remote.Size, MTime: remote.MTime, Rev: remote.UpdatedAt,
+		Chunks: remote.Chunks,
 	}
 }
 

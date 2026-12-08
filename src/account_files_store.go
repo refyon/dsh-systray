@@ -63,6 +63,8 @@ type fileSyncAction struct {
 	Sha256     string `json:"sha256,omitempty"`
 	Mtime      int64  `json:"mtime,omitempty"`
 	Rev        int64  `json:"rev,omitempty"`
+	// Chunks 大文件分块摘要（按顺序）：非空时按块拼装下载，Sha256 仍是整文件摘要
+	Chunks []string `json:"chunks,omitempty"`
 }
 
 // fileQuota 容量快照。

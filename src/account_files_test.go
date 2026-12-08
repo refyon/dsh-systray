@@ -2568,3 +2568,42 @@ func TestFileSyncBriefErrorsCapsList(t *testing.T) {
 		t.Fatalf("超过 3 条时应截断并标注总数：%q", got)
 	}
 }
+
+// TestFileSyncDownloadActionUsesChunks 分块文件按块拼装取回，不走整文件 sha 直取。
+func TestFileSyncDownloadActionUsesChunks(t *testing.T) {
+	ctx := context.Background()
+	chunked := &stubChunkedRemote{}
+	data, err := fileSyncDownloadAction(ctx, chunked, fileSyncAction{
+		EntryID: "e1", RelPath: "big.bin", Sha256: "aa", Chunks: []string{"c1", "c2"},
+	})
+	if err != nil || string(data) != "chunks:c1,c2" {
+		t.Fatalf("应按块拼装：%q %v", data, err)
+	}
+	if chunked.chunkCalls != 1 || chunked.blobCalls != 0 {
+		t.Fatalf("不该走整文件直取：chunk=%d blob=%d", chunked.chunkCalls, chunked.blobCalls)
+	}
+	// 没有块信息（普通文件）仍按 sha 直取
+	if _, err := fileSyncDownloadAction(ctx, chunked, fileSyncAction{EntryID: "e1", RelPath: "a.txt", Sha256: "bb"}); err != nil {
+		t.Fatalf("普通文件下载失败: %v", err)
+	}
+	if chunked.blobCalls != 1 {
+		t.Fatalf("普通文件应按 sha 直取，blob=%d", chunked.blobCalls)
+	}
+}
+
+// stubChunkedRemote 同时支持按块与按 sha 取回的远端。
+type stubChunkedRemote struct {
+	fileSyncRemote
+	chunkCalls int
+	blobCalls  int
+}
+
+func (r *stubChunkedRemote) DownloadChunks(_ context.Context, sha string, chunks []string) ([]byte, error) {
+	r.chunkCalls++
+	return []byte("chunks:" + strings.Join(chunks, ",")), nil
+}
+
+func (r *stubChunkedRemote) DownloadBlob(_ context.Context, sha string) ([]byte, error) {
+	r.blobCalls++
+	return []byte("blob:" + sha), nil
+}

@@ -3,6 +3,8 @@ package cloudsync
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -476,5 +478,51 @@ func TestSpaceCompactLogsSkipsFreshForeignDevice(t *testing.T) {
 	}
 	if ops, err := sp.LoadOps(ctx); err != nil || len(ops) != 3 {
 		t.Fatalf("外部设备的 op 不能丢：%v %d", err, len(ops))
+	}
+}
+
+// TestSpaceChunkedBlobRoundTrip 大文件分块上传/下载：块内容按块摘要寻址（同内容可复用），
+// 拼装后按整文件摘要校验；块丢失/被篡改必须报错。
+func TestSpaceChunkedBlobRoundTrip(t *testing.T) {
+	_, store := newTestProvider(t)
+	sp := newTestSpace(t, store, "dev-a", 1000)
+	ctx := context.Background()
+
+	data := make([]byte, 3*1024*1024+123) // 3 MB + 尾巴：切成 1 MB 的 4 块
+	for i := range data {
+		data[i] = byte('a' + i%26)
+	}
+	chunkSize := 1 << 20
+	chunks, err := sp.PutBlobChunked(ctx, data, chunkSize)
+	if err != nil {
+		t.Fatalf("PutBlobChunked: %v", err)
+	}
+	if len(chunks) != 4 {
+		t.Fatalf("应切成 4 块，实际 %d", len(chunks))
+	}
+	sum := sha256.Sum256(data)
+	full := hex.EncodeToString(sum[:])
+	got, err := sp.GetBlobChunked(ctx, full, chunks)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("拼装内容不一致：%v", err)
+	}
+
+	// 原样再传一次：块内容不变 → 复用同一批对象（对象数不增加）
+	before, _ := store.List(ctx, SpaceRoot+"/blobs/")
+	if _, err := sp.PutBlobChunked(ctx, data, chunkSize); err != nil {
+		t.Fatalf("PutBlobChunked second: %v", err)
+	}
+	after, _ := store.List(ctx, SpaceRoot+"/blobs/")
+	if len(after) != len(before) {
+		t.Fatalf("相同内容不应新增对象：%d → %d", len(before), len(after))
+	}
+
+	// 整文件摘要不符 → 报错（块本身校验通过也不会静默接受）
+	if _, err := sp.GetBlobChunked(ctx, strings.Repeat("0", 64), chunks); err == nil {
+		t.Fatal("整文件摘要不符时必须报错")
+	}
+	// 缺块 → 报错
+	if _, err := sp.GetBlobChunked(ctx, full, chunks[:2]); err == nil {
+		t.Fatal("块列表被截断时必须报错")
 	}
 }

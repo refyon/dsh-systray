@@ -1,6 +1,7 @@
 package syncv2
 
 import (
+	"strings"
 	"testing"
 
 	"dsh-systray/internal/cloudsync"
@@ -140,5 +141,39 @@ func TestPlanFileActionsRemoveEntryTombstone(t *testing.T) {
 	actions = PlanFileActions([]FileLocalEntry{{ID: "e9", Name: "mine", Kind: cloudsync.EntryKindDir}}, nil, SnapshotFromOps(nil))
 	if len(actions) != 1 || actions[0].Kind != "create_entry" {
 		t.Fatalf("无墓碑时应补登记：%+v", actions)
+	}
+}
+
+// TestChunksFlowThroughSnapshotPlanAndLiveSet 分块文件：快照带块列表、下载动作带块列表、
+// 存活集包含块对象（否则回收会把块删掉，文件就再也拼不回来）。
+func TestChunksFlowThroughSnapshotPlanAndLiveSet(t *testing.T) {
+	blob := strings.Repeat("a", 64)
+	chunk1 := strings.Repeat("b", 64)
+	chunk2 := strings.Repeat("c", 64)
+	ops := []cloudsync.Op{
+		{OpID: "1", HLC: cloudsync.HLC{Wall: 1000, Device: "dev-a"}, Type: cloudsync.OpAddEntry, EntryID: "e1", Name: "big.bin", Kind: cloudsync.EntryKindFile},
+		{OpID: "2", HLC: cloudsync.HLC{Wall: 1100, Device: "dev-a"}, Type: cloudsync.OpPutFile,
+			EntryID: "e1", RelPath: "big.bin", Blob: blob, Size: 100, Chunks: []string{chunk1, chunk2}},
+	}
+	snap := SnapshotFromOps(ops)
+	f := snap.Files[fileKey("e1", "big.bin")]
+	if f.SHA256 != blob || len(f.Chunks) != 2 || f.Chunks[0] != chunk1 {
+		t.Fatalf("快照应带整文件摘要与块列表：%+v", f)
+	}
+	live := LiveBlobs(ops)
+	for _, h := range []string{blob, chunk1, chunk2} {
+		if !live[h] {
+			t.Fatalf("存活集应包含 %s…", h[:4])
+		}
+	}
+	var dl *FileAction
+	for _, a := range PlanFileActions(nil, nil, snap) {
+		if a.Kind == "download" {
+			cp := a
+			dl = &cp
+		}
+	}
+	if dl == nil || len(dl.Chunks) != 2 || dl.SHA256 != blob {
+		t.Fatalf("下载动作应带块列表：%+v", dl)
 	}
 }

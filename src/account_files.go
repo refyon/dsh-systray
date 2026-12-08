@@ -1418,8 +1418,17 @@ type fileSyncBlobRemote interface {
 	DownloadBlob(ctx context.Context, sha256 string) ([]byte, error)
 }
 
-// fileSyncDownloadAction 取一份远端文件内容：能用 sha 直取就直取，否则回落到按路径反查。
+// fileSyncChunkedRemote 远端可选能力：按块列表取回大文件（动作里带着块摘要，不必再读 op-log）。
+type fileSyncChunkedRemote interface {
+	DownloadChunks(ctx context.Context, sha256 string, chunks []string) ([]byte, error)
+}
+
+// fileSyncDownloadAction 取一份远端文件内容：分块文件按块拼装；普通文件按 sha 直取；
+// 老后端（Cloudflare）才回落到按 entry/相对路径反查。
 func fileSyncDownloadAction(ctx context.Context, remote fileSyncRemote, a fileSyncAction) ([]byte, error) {
+	if cr, ok := remote.(fileSyncChunkedRemote); ok && len(a.Chunks) > 0 {
+		return cr.DownloadChunks(ctx, a.Sha256, a.Chunks)
+	}
 	if br, ok := remote.(fileSyncBlobRemote); ok && a.Sha256 != "" {
 		return br.DownloadBlob(ctx, a.Sha256)
 	}
