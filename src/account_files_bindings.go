@@ -677,7 +677,15 @@ func fileSyncRefreshQuota() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	q, err := remote.Quota(ctx)
+	var q fileQuota
+	var err error
+	if fr, ok := remote.(interface {
+		QuotaNow(context.Context) (fileQuota, error)
+	}); ok {
+		q, err = fr.QuotaNow(ctx)
+	} else {
+		q, err = remote.Quota(ctx)
+	}
 	if err != nil {
 		return
 	}

@@ -54,6 +54,8 @@ type Manager struct {
 	space      *cloudsync.Space
 	spaceGen   uint64
 	generation uint64
+	// quotaAt 上次成功读取容量的时间（节流用，见 quotaRefreshTTL）
+	quotaAt time.Time
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -97,7 +99,19 @@ func (m *Manager) DeviceID() string {
 	return m.cfg.DeviceID
 }
 
+// quotaRefreshTTL 容量刷新的最短间隔：读容量要 1–2 个请求，而它只在界面上展示，没必要每轮同步都拉。
+const quotaRefreshTTL = 5 * time.Minute
+
 func (m *Manager) RefreshQuota(ctx context.Context) (cloudsync.Quota, error) {
+	return m.refreshQuota(ctx, false)
+}
+
+// RefreshQuotaNow 强制刷新容量：删除条目/文件后云端已释放空间，界面要立刻反映（用户要求）。
+func (m *Manager) RefreshQuotaNow(ctx context.Context) (cloudsync.Quota, error) {
+	return m.refreshQuota(ctx, true)
+}
+
+func (m *Manager) refreshQuota(ctx context.Context, force bool) (cloudsync.Quota, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureFreshTokenLocked(ctx); err != nil {
@@ -106,12 +120,44 @@ func (m *Manager) RefreshQuota(ctx context.Context) (cloudsync.Quota, error) {
 	if m.token.AccessToken == "" {
 		return m.quota, fmt.Errorf("%w: empty access token", cloudsync.ErrUnauthorized)
 	}
+	if !force && m.quota.Known && time.Since(m.quotaAt) < quotaRefreshTTL {
+		return m.quota, nil
+	}
 	quota, err := m.provider.Quota(ctx, m.token)
 	if err != nil {
 		return m.quota, err
 	}
-	m.quota = quota
-	return quota, nil
+	m.quota = m.withAppUsageLocked(ctx, quota)
+	m.quotaAt = time.Now()
+	return m.quota, nil
+}
+
+// withAppUsageLocked 用「应用目录自身占用」覆盖 quota.used。
+//
+// 服务端的 /me/drive quota.used 是异步聚合的，实测会停旧值十几小时（2026-12-09：目录实际 72.8 MB，
+// 服务端仍报 64.4 MB），而应用目录的 size 是实时的。总容量仍用服务端的 quota.total。
+// Provider 不支持（如 Cloudflare 由服务端自报配额）时原样返回。
+func (m *Manager) withAppUsageLocked(ctx context.Context, quota cloudsync.Quota) cloudsync.Quota {
+	usager, ok := m.provider.(interface {
+		AppUsage(context.Context, cloudsync.TokenSet) (int64, error)
+	})
+	if !ok {
+		return quota
+	}
+	used, err := usager.AppUsage(ctx, m.token)
+	if err != nil {
+		log.Printf("[syncv2] 读取同步目录占用失败（沿用服务端容量值）: %v", err)
+		return quota
+	}
+	quota.Used = used
+	if quota.Total > 0 {
+		quota.Free = quota.Total - used
+		if quota.Free < 0 {
+			quota.Free = 0
+		}
+	}
+	quota.Known = quota.Total > 0 || used > 0
+	return quota
 }
 
 func (m *Manager) Status() Status {
@@ -200,7 +246,8 @@ func (m *Manager) ImportToken(ctx context.Context, provider cloudsync.ProviderKi
 	}
 	// 旧 Cloudflare 服务没有 /v1/store/quota；容量失败不影响恢复登录与本地文件列表。
 	if quota, qerr := m.provider.Quota(ctx, m.token); qerr == nil {
-		m.quota = quota
+		m.quota = m.withAppUsageLocked(ctx, quota)
+		m.quotaAt = time.Now()
 	}
 	if err := m.creds.Save(ctx, m.provider.ID(), m.cfg.AccountID, m.token); err != nil {
 		m.lastErr = err.Error()
@@ -453,7 +500,8 @@ func (m *Manager) refreshAccountLocked(ctx context.Context) error {
 	m.account = account
 	// 容量不是登录必需（AppFolder 权限甚至读不到 /me/drive），失败时保留旧值。
 	if quota, qerr := m.provider.Quota(ctx, m.token); qerr == nil {
-		m.quota = quota
+		m.quota = m.withAppUsageLocked(ctx, quota)
+		m.quotaAt = time.Now()
 	}
 	return nil
 }

@@ -184,6 +184,24 @@ func (p *OneDriveProvider) Quota(ctx context.Context, token TokenSet) (Quota, er
 	return Quota{Used: out.Quota.Used, Total: out.Quota.Total, Free: out.Quota.Remaining, Known: out.Quota.Total > 0 || out.Quota.Used > 0}, nil
 }
 
+// AppUsage 应用目录当前占用（字节，递归）。
+//
+// 为什么不用 /me/drive 的 quota.used：个人版 OneDrive 的用量是服务端异步聚合的，实测会长时间停在
+// 旧值上（2026-12-09：应用目录实际 72.8 MB，quota.used 仍报 64.4 MB，十几个小时没动）。而应用目录
+// 自身的 size 是实时的——「已用」用它才准确；总容量仍取 /me/drive 的 quota.total。
+func (p *OneDriveProvider) AppUsage(ctx context.Context, token TokenSet) (int64, error) {
+	if err := validateToken(token); err != nil {
+		return 0, err
+	}
+	var out struct {
+		Size int64 `json:"size"`
+	}
+	if err := p.doJSON(ctx, http.MethodGet, p.graphBase+"/me/drive/special/approot?$select=size", token, nil, &out); err != nil {
+		return 0, err
+	}
+	return out.Size, nil
+}
+
 func (p *OneDriveProvider) Store(_ context.Context, token TokenSet) (ObjectStore, error) {
 	if err := validateToken(token); err != nil {
 		return nil, err

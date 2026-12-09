@@ -1137,14 +1137,20 @@ func fileSyncCheck(ctx context.Context, remote fileSyncRemote) (fileSyncResult, 
 	// 网络调用放到锁外：否则界面上的「移动」等操作会被整轮同步阻塞（现场：约 10s 才弹选择框）
 	q, err := remote.Quota(ctx)
 	if err != nil {
-		fileSyncMu.Lock()
-		fileSyncCur.LastError = accountErrorText(err)
-		_ = saveFileSyncStateLocked(fileSyncCur)
-		fileSyncMu.Unlock()
 		if accountErrorCode(err) == accErrUnauthorized {
+			fileSyncMu.Lock()
+			fileSyncCur.LastError = accountErrorText(err)
+			_ = saveFileSyncStateLocked(fileSyncCur)
+			fileSyncMu.Unlock()
 			fileSyncInvalidateAuth()
+			return res, err
 		}
-		return res, err
+		// 容量读不到不该毁掉整轮同步：超时/网络抖动都会走到这里，上一版直接 return 导致
+		// 那一轮什么都没同步（2026-12-09 现场：一次 quota 超时整轮失败）。沿用上次值继续。
+		log.Printf("[files] 读取容量失败（沿用上次值，继续同步）: %v", err)
+		fileSyncMu.Lock()
+		q = fileQuota{Used: fileSyncCur.QuotaUsed, Limit: fileSyncCur.QuotaLimit, Tier: fileSyncCur.QuotaTier}
+		fileSyncMu.Unlock()
 	}
 
 	fileSyncMu.Lock()

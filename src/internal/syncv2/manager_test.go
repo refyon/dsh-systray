@@ -201,3 +201,59 @@ func TestRestoreLogsOutOnUnauthorized(t *testing.T) {
 		t.Fatal("401 后应删除本地凭据")
 	}
 }
+
+// fakeUsageProvider 在 FakeProvider 之上补 AppUsage，用于验证「已用取应用目录占用」。
+type fakeUsageProvider struct {
+	*cloudsync.FakeProvider
+	appUsed    int64
+	total      int64
+	quotaCalls int
+}
+
+func (p *fakeUsageProvider) Quota(context.Context, cloudsync.TokenSet) (cloudsync.Quota, error) {
+	p.quotaCalls++
+	return cloudsync.Quota{Used: 1000, Total: p.total, Free: p.total - 1000, Known: true}, nil
+}
+
+func (p *fakeUsageProvider) AppUsage(context.Context, cloudsync.TokenSet) (int64, error) {
+	return p.appUsed, nil
+}
+
+// TestManagerQuotaUsesAppUsageAndThrottles 「已用」取应用目录自身占用（服务端 quota.used 会长时间
+// 停在旧值），总量取服务端 quota.total；刷新按 5 分钟节流，强制刷新可立即拿到最新值。
+func TestManagerQuotaUsesAppUsageAndThrottles(t *testing.T) {
+	ctx := context.Background()
+	cur := cloudsync.NewFakeProvider()
+	p := &fakeUsageProvider{FakeProvider: cur, appUsed: 2048, total: 5000}
+	creds, err := cloudsync.NewFileCredentialStore(filepath.Join(t.TempDir(), "sync-credentials.json"))
+	if err != nil {
+		t.Fatalf("NewFileCredentialStore: %v", err)
+	}
+	mgr := &Manager{cfg: Config{Provider: cloudsync.ProviderOneDrive, DeviceID: "dev-a"}, provider: p, creds: creds}
+	token := cloudsync.TokenSet{AccessToken: "access", RefreshToken: "refresh", ExpiresAt: time.Now().Add(time.Hour)}
+	if _, err := mgr.ImportToken(ctx, cloudsync.ProviderOneDrive, token, "fake-user"); err != nil {
+		t.Fatalf("ImportToken: %v", err)
+	}
+
+	st := mgr.Status()
+	if st.QuotaUsed != 2048 || st.QuotaTotal != 5000 || st.QuotaFree != 2952 {
+		t.Fatalf("登录后容量 = %+v（应为应用目录占用 2048 / 总量 5000）", st)
+	}
+
+	calls := p.quotaCalls
+	if _, err := mgr.RefreshQuota(ctx); err != nil {
+		t.Fatalf("RefreshQuota: %v", err)
+	}
+	if p.quotaCalls != calls {
+		t.Fatalf("节流期内不应重新请求服务端，calls=%d", p.quotaCalls)
+	}
+
+	p.appUsed = 4096
+	q, err := mgr.RefreshQuotaNow(ctx)
+	if err != nil {
+		t.Fatalf("RefreshQuotaNow: %v", err)
+	}
+	if q.Used != 4096 || q.Free != 904 {
+		t.Fatalf("强制刷新后 = %+v", q)
+	}
+}

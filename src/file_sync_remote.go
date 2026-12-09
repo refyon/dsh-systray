@@ -67,6 +67,15 @@ func (r *v2FileRemote) Quota(ctx context.Context) (fileQuota, error) {
 	return fileQuota{Used: q.Used, Limit: q.Total, Tier: r.mgr.Status().Provider}, nil
 }
 
+// QuotaNow 强制刷新容量（删除条目/文件后界面要立刻反映；平时 5 分钟节流）。
+func (r *v2FileRemote) QuotaNow(ctx context.Context) (fileQuota, error) {
+	q, err := r.mgr.RefreshQuotaNow(ctx)
+	if err != nil {
+		return fileSyncQuotaFromStatus(r.mgr.Status()), err
+	}
+	return fileQuota{Used: q.Used, Limit: q.Total, Tier: r.mgr.Status().Provider}, nil
+}
+
 func (r *v2FileRemote) CreateEntry(ctx context.Context, e fileSyncEntryBody) (fileSyncRemoteEntry, error) {
 	space, err := r.mgr.Space(ctx)
 	if err != nil {
