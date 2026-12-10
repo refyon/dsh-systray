@@ -72,6 +72,8 @@ type desktopAppInfo struct {
 	ResourcesDir string // resources 目录（读 app-update.yml 用）
 	Channel      string // 更新通道（app-update.yml 的 channel）
 	FeedURL      string // 更新清单地址（<基址>/<通道>[-mac].yml）
+	// Origin 安装来源：official（带 app-update.yml 的官方包）| unofficial（第三方构建）。
+	Origin string
 }
 
 // DesktopAppInfo 暴露给设置页的桌面端状态快照。
@@ -82,6 +84,7 @@ type DesktopAppInfo struct {
 	Running   bool   `json:"running"`
 	Channel   string `json:"channel"`
 	FeedURL   string `json:"feedURL"`
+	Origin    string `json:"origin"`
 }
 
 // desktopDetectTTL 安装检测缓存时长：托盘每 2 秒刷新一次菜单、设置页每 3 秒刷新一次状态，
@@ -285,6 +288,12 @@ func finalizeDesktopApp(info desktopAppInfo) desktopAppInfo {
 	cfg := readDesktopUpdateConfig(info.ResourcesDir)
 	info.Channel = cfg.Channel
 	info.FeedURL = desktopFeedURL(cfg.BaseURL, cfg.Channel, runtime.GOOS, runtime.GOARCH)
+	// 官方桌面端总会写 app-update.yml；unsigned 第三方构建不写（官方文档明确），据此判来源。
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		info.Origin = desktopOriginUnofficial
+	} else {
+		info.Origin = desktopOriginOfficial
+	}
 	return info
 }
 
@@ -510,23 +519,15 @@ func desktopInstallerPath(installerURL string) (string, error) {
 // 版本，因此不做「稳定版 / 预发布通道」过滤。
 func checkDesktopUpdate() ModuleUpdate {
 	info := desktopApp()
-	out := ModuleUpdate{Current: info.Version}
 	if !info.Installed {
-		out.Error = "未检测到官方桌面端，无法检查桌面端更新。"
-		return out
+		return ModuleUpdate{Current: info.Version, Error: "未检测到官方桌面端，无法检查桌面端更新。"}
 	}
-	feed, err := fetchDesktopFeed(info.FeedURL)
+	official, officialErr, unofficial, unofficialErr := resolveDesktopCandidates(info)
+	chosen, needConfirm, err := pickDesktopCandidate(official, officialErr, unofficial, unofficialErr)
 	if err != nil {
-		out.Error = "无法获取桌面端更新清单：" + err.Error()
-		return out
+		return ModuleUpdate{Current: info.Version, Error: err.Error()}
 	}
-	out.Latest = feed.Version
-	if isNewerVersion(feed.Version, info.Version) {
-		out.HasUpdate = true
-	} else {
-		out.Latest = withV(info.Version)
-	}
-	return out
+	return buildDesktopUpdateResult(info.Version, chosen, needConfirm)
 }
 
 // StartDesktopUpdate 下载官方安装包并启动安装向导（desktop 启动方式下的「更新」）。
@@ -542,29 +543,42 @@ func (a *App) StartDesktopUpdate() {
 		showMessageBox("未检测到官方桌面端，无法更新。", appName)
 		return
 	}
-	feed, err := fetchDesktopFeed(info.FeedURL)
+	official, officialErr, unofficial, unofficialErr := resolveDesktopCandidates(info)
+	chosen, needConfirm, err := pickDesktopCandidate(official, officialErr, unofficial, unofficialErr)
 	if err != nil {
 		showMessageBox("检查桌面端更新失败：\n"+err.Error(), appName)
 		return
 	}
-	if !isNewerVersion(feed.Version, info.Version) {
+	if !isNewerVersion(chosen.version(), info.Version) {
 		return
 	}
-	installer, hasSum := desktopInstallerURL(feed, runtime.GOOS)
-	if installer == "" {
-		showMessageBox("更新清单中没有可用的安装包地址。", appName)
-		return
+	if needConfirm {
+		switch askUnofficialDesktop(dialogOfficialVersion(official, officialErr), chosen.version()) {
+		case unofficialDialogInstall:
+			// 用户接受第三方构建，按原计划下载。
+		case unofficialDialogOfficial:
+			if !official.usable() || officialErr != nil {
+				showMessageBox("官方桌面端更新信息不可用，无法回退到官方版本。", appName)
+				return
+			}
+			chosen = official
+			if !isNewerVersion(chosen.version(), info.Version) {
+				return
+			}
+		default:
+			return
+		}
 	}
-	if !isDesktopUpdateAssetURL(installer) {
-		showMessageBox("更新清单中的安装包地址不在官方下载域名内，已中止。", appName)
-		return
+	action := "开始更新桌面端"
+	if chosen.unofficial {
+		action = "开始更新第三方桌面端构建"
 	}
-	logUI("开始更新桌面端", fmt.Sprintf("当前 %s | 目标 %s", orDash(info.Version), withV(feed.Version)))
+	logUI(action, fmt.Sprintf("当前 %s | 目标 %s", orDash(info.Version), withV(chosen.version())))
 	if appCtx != nil {
 		wruntime.WindowShow(appCtx)
 		ensureMainWindowForeground()
 	}
-	go runDesktopAppUpdate(info, feed, installer, hasSum)
+	go runDesktopAppUpdate(info, chosen.feed, chosen.installerURL, chosen.hasSum)
 }
 
 // startDesktopInstallFlow 「安装桌面端」（启动方式询问里选安装，或未安装时的手动安装入口）：
@@ -583,29 +597,102 @@ func startDesktopInstallFlow() {
 		showMessageBox("已检测到官方桌面端，无需重复安装。", appName)
 		return
 	}
-	feedURL := desktopFeedURL("", "", runtime.GOOS, runtime.GOARCH)
-	feed, err := fetchDesktopFeed(feedURL)
-	if err != nil {
-		showMessageBox("获取官方桌面端安装包信息失败：\n"+err.Error()+"\n\n更新源："+feedURL, appName)
+	official, officialErr, unofficial, unofficialErr := resolveDesktopCandidates(info)
+	chosen, needConfirm, err := pickDesktopCandidate(official, officialErr, unofficial, unofficialErr)
+	if err != nil || !chosen.usable() {
+		msg := "获取桌面端安装包信息失败："
+		if err != nil {
+			msg += "\n" + err.Error()
+		}
+		showMessageBox(msg, appName)
 		return
 	}
-	installer, hasSum := desktopInstallerURL(feed, runtime.GOOS)
-	if installer == "" || !isDesktopUpdateAssetURL(installer) {
-		showMessageBox("官方更新源中没有可用的安装包地址，已中止。\n\n更新源："+feedURL, appName)
-		return
+	if needConfirm {
+		switch askUnofficialDesktop(dialogOfficialVersion(official, officialErr), chosen.version()) {
+		case unofficialDialogInstall:
+			// 用户接受第三方构建，按原计划下载。
+		case unofficialDialogOfficial:
+			if !official.usable() || officialErr != nil {
+				showMessageBox("官方桌面端安装包信息不可用，无法回退到官方版本。", appName)
+				return
+			}
+			chosen = official
+		default:
+			return
+		}
 	}
-	logUI("安装官方桌面端", withV(feed.Version))
+	launchDesktopInstallCandidate(info, chosen)
+}
+
+// launchDesktopInstallCandidate 启动安装包下载（确认流程由调用方负责）。
+func launchDesktopInstallCandidate(info desktopAppInfo, chosen desktopCandidate) {
+	action := "安装官方桌面端"
+	if chosen.unofficial {
+		action = "安装第三方桌面端构建"
+	}
+	logUI(action, withV(chosen.version()))
 	if appCtx != nil {
 		wruntime.WindowShow(appCtx)
 		ensureMainWindowForeground()
 	}
 	// 未安装：info 只用于日志与「桌面端是否在运行」判定（Exe 为空时按进程名匹配，仍安全）。
-	go runDesktopAppUpdate(info, feed, installer, hasSum)
+	go runDesktopAppUpdate(info, chosen.feed, chosen.installerURL, chosen.hasSum)
+}
+
+// InstallDesktopAppFrom 设置页确认弹窗后的下载入口：source = official | unofficial。
+// 复用 GetDesktopInstallPlan 的短时缓存，避免用户确认后再次等待网络查询；缓存过期则重新解析。
+func (a *App) InstallDesktopAppFrom(source string) {
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source != "unofficial" {
+		source = "official"
+	}
+	logUI("安装桌面端", "来源："+source)
+	startDesktopInstallFlowFrom(source)
+}
+
+// startDesktopInstallFlowFrom 按已确认的来源直接下载，不再弹原生确认框。
+func startDesktopInstallFlowFrom(source string) {
+	if pluginBatchRunning() {
+		showMessageBox("正在批量处理插件（更新/删除），请等待完成后再安装桌面端。", appName)
+		return
+	}
+	info := desktopApp()
+	if info.Installed {
+		showMessageBox("已检测到官方桌面端，无需重复安装。", appName)
+		return
+	}
+	official, officialErr, unofficial, unofficialErr, cached := loadDesktopInstallPlan()
+	if !cached {
+		official, officialErr, unofficial, unofficialErr = resolveDesktopCandidates(info)
+	}
+	var chosen desktopCandidate
+	if source == "unofficial" {
+		if unofficialErr != nil || !unofficial.usable() {
+			msg := "获取第三方构建信息失败："
+			if unofficialErr != nil {
+				msg += "\n" + unofficialErr.Error()
+			}
+			showMessageBox(msg, appName)
+			return
+		}
+		chosen = unofficial
+	} else {
+		if officialErr != nil || !official.usable() {
+			msg := "获取官方桌面端安装包信息失败："
+			if officialErr != nil {
+				msg += "\n" + officialErr.Error()
+			}
+			showMessageBox(msg, appName)
+			return
+		}
+		chosen = official
+	}
+	launchDesktopInstallCandidate(info, chosen)
 }
 
 // InstallDesktopApp 设置页「安装桌面端」：下载官方安装包并启动安装向导（未安装时才受理）。
 func (a *App) InstallDesktopApp() {
-	logUI("安装官方桌面端", "设置页手动触发")
+	logUI("安装桌面端", "设置页手动触发")
 	startDesktopInstallFlow()
 }
 
@@ -626,26 +713,32 @@ func runDesktopAppUpdate(info desktopAppInfo, feed desktopFeed, installerURL str
 		return
 	}
 	log.Printf("desktop update: downloading %s -> %s", installerURL, dest)
+	downloadStart := time.Now()
 	if err := downloadFileWithProgress(ctx, installerURL, dest, func(pct float64) {
 		emitSplash("", pct)
 	}); err != nil {
 		if ctx.Err() != nil {
 			// 用户取消：与自身更新一致——关进度视图、清忙标记、按「已取消」收尾（不弹错误提示）
+			log.Printf("desktop update: download cancelled after %s", time.Since(downloadStart).Round(time.Second))
 			splash.Close()
 			harnessOpBusy.Store(false)
 			emitUpdateDone(false, true, "")
 			return
 		}
+		log.Printf("desktop update: download failed after %s: %v", time.Since(downloadStart).Round(time.Second), err)
 		finishHarnessUpdate(splash, T("下载桌面端安装包失败：")+"\n"+err.Error(), false, "")
 		return
 	}
+	log.Printf("desktop update: downloaded %s in %s", filepath.Base(dest), time.Since(downloadStart).Round(time.Second))
 
 	if hasSum {
 		if err := verifyFileSHA512(dest, feed.SHA512); err != nil {
+			log.Printf("desktop update: checksum verification failed: %v", err)
 			_ = os.Remove(dest) // 校验失败不留残包，避免用户误点
 			finishHarnessUpdate(splash, T("桌面端安装包校验失败：")+"\n"+err.Error(), false, "")
 			return
 		}
+		log.Printf("desktop update: checksum verified")
 	} else {
 		log.Printf("desktop update: 清单未提供校验和，跳过校验（%s）", filepath.Base(dest))
 	}
@@ -663,7 +756,38 @@ func runDesktopAppUpdate(info desktopAppInfo, feed desktopFeed, installerURL str
 		return
 	}
 	invalidateDesktopAppCache()
+	if !info.Installed {
+		// 全新安装：安装向导启动后轮询 .app 是否落盘，首次检测到即把启动方式切到 Desktop UI。
+		go watchDesktopInstallSwitch()
+	}
 	finishHarnessUpdate(splash, TF(T("安装包已下载并启动安装程序：\n%s"), dest), true, "")
+}
+
+// watchDesktopInstallSwitch 安装向导启动后轮询安装结果（最多 10 分钟）：首次检测到桌面端时，
+// 若当前偏好是 Web UI 就自动切换为 Desktop UI（用户 2026-12-10 要求：装完桌面端后托盘应直接用桌面端）。
+// 切换会停掉后台 Web 服务（桌面端自带引擎），故写日志并通知前端刷新设置页。
+func watchDesktopInstallSwitch() {
+	deadline := time.Now().Add(10 * time.Minute)
+	for time.Now().Before(deadline) {
+		time.Sleep(2 * time.Second)
+		invalidateDesktopAppCache()
+		info := desktopApp()
+		if !info.Installed {
+			continue
+		}
+		log.Printf("desktop install detected: version=%s origin=%s", info.Version, info.Origin)
+		if normalizeLaunchTarget(launchTargetPref) == launchTargetWeb {
+			logUI("桌面端安装完成", "自动切换为 Desktop UI")
+			setLaunchTarget(launchTargetDesktop) // 内含：停止后台 Web 服务
+		} else {
+			refreshTrayTexts()
+		}
+		if appCtx != nil {
+			wruntime.EventsEmit(appCtx, "launch:changed", nil)
+		}
+		return
+	}
+	log.Printf("desktop install watcher: app not detected within 10m")
 }
 
 // ==================== Wails Bindings ====================
@@ -678,6 +802,7 @@ func (a *App) GetDesktopApp() DesktopAppInfo {
 		Running:   info.Installed && desktopAppProcessRunning(info),
 		Channel:   info.Channel,
 		FeedURL:   info.FeedURL,
+		Origin:    info.Origin,
 	}
 }
 

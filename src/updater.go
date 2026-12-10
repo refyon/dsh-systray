@@ -2025,20 +2025,77 @@ func downloadFileTo(ctx context.Context, url, dest string) error {
 // 支持进度回调（pct 0~1，nil 表示不回调）与取消（ctx 取消即中断）。config.json 的 updateMirror 插到最前优先尝试。
 func downloadFileWithProgress(ctx context.Context, url, dest string, onProgress func(pct float64)) error {
 	var (
-		tried   []string
-		lastErr error
+		tried    []string
+		lastErr  error
+		deferred []*slowDownloadSource
 	)
-	for _, candidate := range downloadCandidates(url) {
-		if err := downloadOnce(ctx, candidate, dest, onProgress); err == nil {
-			return nil
-		} else if ctx.Err() != nil {
-			return ctx.Err() // 已取消，直接返回
+	logDownloadOK := func(label string, start time.Time) {
+		if st, serr := os.Stat(dest); serr == nil {
+			speed := float64(st.Size()) / time.Since(start).Seconds() / 1024 / 1024
+			log.Printf("download: ok via %s (%s in %s, %.1f MB/s)", label,
+				formatInstallerSize(st.Size()), time.Since(start).Round(time.Second), speed)
 		} else {
-			tried = append(tried, candidate)
-			lastErr = err
+			log.Printf("download: ok via %s in %s", label, time.Since(start).Round(time.Second))
 		}
 	}
-	return downloadCandidatesError(tried, lastErr)
+	for _, candidate := range downloadCandidates(url) {
+		label := downloadCandidateLabel(candidate)
+		start := time.Now()
+		err := downloadOnce(ctx, candidate, dest, onProgress)
+		if err == nil {
+			logDownloadOK(label, start)
+			return nil
+		}
+		if ctx.Err() != nil {
+			log.Printf("download: cancelled via %s after %s", label, time.Since(start).Round(time.Second))
+			return ctx.Err() // 已取消，直接返回
+		}
+		if slow, ok := err.(*slowDownloadSource); ok {
+			if slow.speed > 0 {
+				log.Printf("download: %s slow (%.1f MB/s), trying other sources first", label, slow.speed/1024/1024)
+			} else {
+				log.Printf("download: %s speed probe failed, trying other sources first", label)
+			}
+			deferred = append(deferred, slow)
+			continue
+		}
+		log.Printf("download: %s failed after %s: %v", label, time.Since(start).Round(time.Second), err)
+		tried = append(tried, candidate)
+		lastErr = err
+	}
+	// 没有更快的源：按实测吞吐从高到低回落。
+	// 有代理时单流通常更快（并行会被代理限速），一律单流；无代理时慢源才用分段。
+	throughProxy := downloadThroughProxy()
+	sort.Slice(deferred, func(i, j int) bool { return deferred[i].speed > deferred[j].speed })
+	for _, slow := range deferred {
+		label := downloadCandidateLabel(slow.url)
+		start := time.Now()
+		var err error
+		useSingle := throughProxy || slow.speed >= downloadSlowSequentialThreshold
+		if useSingle {
+			log.Printf("download: %s fallback sequential (%.1f MB/s, proxy=%v)", label, slow.speed/1024/1024, throughProxy)
+			err = downloadSequential(ctx, downloadClientWithTimeout(downloadLongTimeout), slow.url, dest, onProgress)
+		} else {
+			log.Printf("download: %s fallback segmented (%.1f MB/s, proxy=false)", label, slow.speed/1024/1024)
+			err = downloadSegmented(ctx, downloadClient, slow.url, dest, slow.total, onProgress)
+		}
+		if err == nil {
+			logDownloadOK(label, start)
+			return nil
+		}
+		if ctx.Err() != nil {
+			log.Printf("download: cancelled via %s after %s", label, time.Since(start).Round(time.Second))
+			return ctx.Err()
+		}
+		log.Printf("download: %s fallback failed after %s: %v", label, time.Since(start).Round(time.Second), err)
+		tried = append(tried, slow.url)
+		lastErr = err
+	}
+	err := downloadCandidatesError(tried, lastErr)
+	if err != nil {
+		log.Printf("download: all sources failed: %v", err)
+	}
+	return err
 }
 
 // downloadCandidates 下载候选地址：GitHub 来源展开为「各镜像前缀 + 直连」，其余地址只用自身。
@@ -2123,11 +2180,24 @@ func buildMirrors() []string {
 // 首段只用于探测（小范围请求拿总长度 + 判断源是否支持 Range），随后的各段**均分整文件**：
 // 首段若取大块（曾用 4MB），5MB 的包里它独占 80% 数据而其余段只剩小尾巴，等于没并发。
 const (
+	// 按用户要求固定单线程下载：本地代理/VPN 对并行连接限速时单流更稳定；
+	// 恢复自适应（单流测速 + 分段）时改回 false。
+	downloadForceSingleStream = true
+
 	downloadProbeSize        = 128 << 10 // 探测请求大小（字节浪费上限）
 	downloadSegmentThreads   = 4         // 常规分段数
 	downloadSegmentMax       = 8         // 大文件分段数
 	downloadSegmentMinSize   = 4 << 20   // 小于该大小不分段（多几次往返不划算）
 	downloadSegmentThreshold = 16 << 20  // 超过该大小用更多分段
+
+	// 单流优先判定：部分本地代理/VPN 对并行连接限速（实测同一代理单流 4.9MB/s、
+	// 8 线程合计仅 ~1MB/s），大文件先测一次单流吞吐，够快就顺序下载，避免分段反被限速。
+	downloadSingleStreamProbeSize   = 2 << 20 // 2MB 速度样本
+	downloadSingleStreamThreshold   = 2 << 20 // ≥2MB/s 判为单流更快
+	downloadProbeTimeout            = 20 * time.Second
+	downloadSingleStreamProbeLimit  = 5 * time.Second
+	downloadLongTimeout             = 20 * time.Minute // 大文件单请求上限（305MB 在 ≥0.25MB/s 时可下完）
+	downloadSlowSequentialThreshold = 512 << 10        // ≥0.5MB/s 的慢源回落到单流；更慢的才用分段
 )
 
 // downloadClient 下载专用 HTTP 客户端：**禁用 HTTP/2**，保证每个分段各占一条 TCP 连接。
@@ -2155,23 +2225,93 @@ var downloadClient = &http.Client{
 	}(),
 }
 
+// downloadThroughProxy 当前出网是否经过代理。本地代理/VPN 常对并行连接限速
+// （实测同一代理单流 4.9MB/s、8 线程合计仅 ~1MB/s），有代理时大文件优先单流。
+func downloadThroughProxy() bool {
+	req, err := http.NewRequest("GET", "https://github.com", nil)
+	if err != nil {
+		return false
+	}
+	u, perr := outboundProxyFunc()(req)
+	return perr == nil && u != nil && u.Host != ""
+}
+
+// downloadClientWithTimeout 复制下载客户端并替换单请求超时（Transport/连接池共享）。
+func downloadClientWithTimeout(d time.Duration) *http.Client {
+	c := *downloadClient
+	c.Timeout = d
+	return &c
+}
+
 // downloadOnce 下载单个候选 URL 到 dest（带整体超时与进度回调）。
 // 先发一个小 Range 请求探测：206 说明支持分段（随后整文件均分并发下载），200 说明源忽略
 // Range——该响应本身就是完整内容，直接顺序写入（等价单连接行为，不额外多发请求）。
 func downloadOnce(ctx context.Context, url, dest string, onProgress func(pct float64)) error {
-	probe, total, err := requestRange(ctx, downloadClient, url, 0, downloadProbeSize-1)
+	// 探测只给 20s：死镜像尽快换下一个，别让一个候选吃满 5 分钟。
+	probe, total, err := requestRange(ctx, downloadClientWithTimeout(downloadProbeTimeout), url, 0, downloadProbeSize-1)
 	if err != nil {
 		return err
 	}
-	// 源忽略 Range（200）或文件不超过探测大小：这一个响应即完整内容
-	if probe.StatusCode != http.StatusPartialContent || total <= downloadProbeSize {
-		return writeBodyTo(probe, dest, onProgress)
+	// 源忽略 Range（200）：小响应直接复用探测结果（避免多发一次请求）；
+	// 大响应/长度未知则重建长超时请求，避免 20s 探测超时截断文件。
+	if probe.StatusCode != http.StatusPartialContent {
+		if probe.ContentLength >= 0 && probe.ContentLength <= downloadProbeSize {
+			return writeBodyTo(probe, dest, onProgress)
+		}
+		probe.Body.Close()
+		return downloadSequential(ctx, downloadClientWithTimeout(downloadLongTimeout), url, dest, onProgress)
+	}
+	if total <= downloadProbeSize {
+		return writeBodyTo(probe, dest, onProgress) // 小文件：探测响应即完整内容
 	}
 	probe.Body.Close() // 探测段丢弃（≤128KB）
+	if downloadForceSingleStream {
+		log.Printf("download: forced single stream")
+		return downloadSequential(ctx, downloadClientWithTimeout(downloadLongTimeout), url, dest, onProgress)
+	}
 	if total < downloadSegmentMinSize {
-		return downloadSequential(ctx, downloadClient, url, dest, onProgress)
+		return downloadSequential(ctx, downloadClientWithTimeout(downloadLongTimeout), url, dest, onProgress)
+	}
+	if total >= downloadSegmentThreshold {
+		speed, ok := measureSingleStream(ctx, url)
+		if ok && speed >= downloadSingleStreamThreshold {
+			log.Printf("download: single stream %.1f MB/s, skip segmentation", speed/1024/1024)
+			return downloadSequential(ctx, downloadClientWithTimeout(downloadLongTimeout), url, dest, onProgress)
+		}
+		// 慢源/测速失败先不下载：换更快的候选，全部试完再回落到它（顺序/分段由调用方决定）。
+		return &slowDownloadSource{url: url, total: total, speed: speed}
 	}
 	return downloadSegmented(ctx, downloadClient, url, dest, total, onProgress)
+}
+
+// slowDownloadSource 单流吞吐偏低的大文件候选：先记下，等所有候选试完再回落到它，
+// 避免在慢镜像上按分段策略耗满超时（现场某镜像 4 分半才 EOF）。
+type slowDownloadSource struct {
+	url   string
+	total int64
+	speed float64 // bytes/s
+}
+
+func (s *slowDownloadSource) Error() string {
+	return fmt.Sprintf("单流吞吐仅 %.1f MB/s", s.speed/1024/1024)
+}
+
+// measureSingleStream 用 2MB 样本测单流吞吐；请求失败返回 ok=false（调用方回落分段）。
+func measureSingleStream(ctx context.Context, url string) (float64, bool) {
+	pctx, cancel := context.WithTimeout(ctx, downloadSingleStreamProbeLimit)
+	defer cancel()
+	resp, _, err := requestRange(pctx, downloadClient, url, 0, downloadSingleStreamProbeSize-1)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	start := time.Now()
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, downloadSingleStreamProbeSize))
+	elapsed := time.Since(start)
+	if elapsed <= 0 || n <= 0 {
+		return 0, false
+	}
+	return float64(n) / elapsed.Seconds(), true
 }
 
 // downloadSequential 不带 Range 的整取（中小文件：不值得分段）。

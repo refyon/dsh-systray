@@ -85,6 +85,10 @@ func resetLaunchDriftBaseline(t *testing.T) {
 	lastResolvedLaunch.Store("")
 	lastResolvedPref.Store("")
 	launchDriftAsked.Store(false)
+	// 漂移用例会触发配置落盘（启动方式降级）：替换为无操作，避免改写本机真实 config.json。
+	oldPersist := persistConfigFn
+	persistConfigFn = func() {}
+	t.Cleanup(func() { persistConfigFn = oldPersist })
 	t.Cleanup(func() {
 		lastResolvedLaunch.Store(oldLaunch)
 		lastResolvedPref.Store(oldPref)
@@ -246,5 +250,36 @@ func TestTrayTextsNeedSync(t *testing.T) {
 	stubDesktopInstalled(t, false) // 桌面端消失 → 解析回退 web（反向同样要同步）
 	if !trayTextsNeedSync() {
 		t.Fatal("解析结果回退 web、菜单文案仍标 desktop：应判定需要同步")
+	}
+}
+
+// TestLaunchDriftDesktopRemovedDowngradesPref 桌面端被卸载（运行期解析桌面端→Web UI）时，
+// 「Desktop UI」偏好应降级为自动检测并持久化，避免下次启动再弹「未检测到桌面端」、
+// 默认按钮「安装桌面端」再次下载并打开安装镜像。
+func TestLaunchDriftDesktopRemovedDowngradesPref(t *testing.T) {
+	resetLaunchDriftBaseline(t)
+	calls := stubAskStartService(t, false)
+	stubStoppedService(t)
+	stubLaunchPref(t, launchTargetDesktop)
+
+	prevPersist := persistConfigFn
+	var persisted atomic.Int32
+	persistConfigFn = func() { persisted.Add(1) }
+	t.Cleanup(func() { persistConfigFn = prevPersist })
+
+	stubDesktopInstalled(t, true)
+	rememberLaunchTargetBaseline() // 基线：偏好 desktop、解析 desktop
+	stubDesktopInstalled(t, false) // 用户卸载桌面端 → 解析回退 web
+
+	checkLaunchTargetDrift()
+
+	if got := normalizeLaunchTarget(launchTargetPref); got != launchTargetAuto {
+		t.Fatalf("桌面端被卸载后偏好应降级为 auto，got %q", got)
+	}
+	if persisted.Load() == 0 {
+		t.Fatal("偏好降级应持久化到配置")
+	}
+	if !waitAskCalls(t, calls, 1) {
+		t.Fatalf("降级后仍应询问是否启动后台服务（实际 %d 次）", calls.Load())
 	}
 }

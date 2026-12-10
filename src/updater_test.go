@@ -308,6 +308,9 @@ func segmentPayload() []byte {
 
 // TestDownloadOnceSegmentedRange 支持 Range 的源：走多连接分段，内容逐字节一致且进度到 1。
 func TestDownloadOnceSegmentedRange(t *testing.T) {
+	if downloadForceSingleStream {
+		t.Skip("固定单线程下载模式：分段用例不适用")
+	}
 	payload := segmentPayload()
 	var rangeReqs int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -372,6 +375,9 @@ func TestDownloadOnceFallbackWhenRangeIgnored(t *testing.T) {
 // TestDownloadOnceSegmentedTruncatedSegment 段内容短于请求区间（源截断）必须报错，
 // 不能把带空洞的文件当成功交给上层解压。
 func TestDownloadOnceSegmentedTruncatedSegment(t *testing.T) {
+	if downloadForceSingleStream {
+		t.Skip("固定单线程下载模式：分段用例不适用")
+	}
 	payload := segmentPayload()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") != "" && r.Header.Get("Range") != "bytes=0-131071" {

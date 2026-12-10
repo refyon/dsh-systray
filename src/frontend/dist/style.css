@@ -921,6 +921,15 @@ input { font-family: inherit; }
   overscroll-behavior: contain;
 }
 
+.modal-link {
+  margin-top: var(--sp-2);
+  color: var(--primary);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  text-decoration: underline;
+  word-break: break-all;
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end; /* 主操作（危险）最右，取消最左：符合“破坏性操作置右”的惯例 */

@@ -289,7 +289,7 @@ checkTrue('路径渲染不含滚动用的内层结构', !T.filesMetaHtml({ size:
 // 常驻信息改由提示行承载；Go 侧一旦容量不足就中止本轮上传（见 account_files.go）。
 checkTrue('容量不足弹窗只弹一次（运行期标志）', /let filesQuotaPrompted = false;/.test(js) && /if \(blocked > 0 && !filesQuotaPrompted\)/.test(js) && /filesQuotaPrompted = true;/.test(js));
 checkTrue('不再按「数量变化」重复弹窗', !js.includes('filesQuotaWarned') && !/blocked !== filesQuota/.test(js));
-checkTrue('信息类弹层只有一个「知道了」（无取消）', /function infoDialog\(/.test(js) && /hideCancel: true/.test(js) && /classList\.toggle\("hidden", !!m\.hideCancel\)/.test(js));
+checkTrue('信息类弹层只有一个「知道了」（无取消）', /function infoDialog\(/.test(js) && /hideCancel: true/.test(js) && /classList\.toggle\("hidden", (?:\w+ \|\| )?!!m\.hideCancel\)/.test(js));
 checkTrue('容量不足时有常驻提示行（说明原因与出路）', /else if \(blocked > 0\) \{/.test(js) && js.includes('有 {0} 个文件因容量不足未同步；清理空间后点「立即同步」重试'));
 checkTrue('blocked 在提示行之前声明（避免 TDZ）', js.indexOf('const blocked = Number(st.blockedCount)') < js.indexOf('else if (blocked > 0)'));
 const goSrc = readFileSync(join(root, '..', '..', 'account_files.go'), 'utf8');

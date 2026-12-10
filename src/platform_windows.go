@@ -1523,6 +1523,11 @@ func askLaunchDesktopInstaller(running bool) bool {
 	return runModernDialog(appName, msg, []string{T("启动安装程序"), T("稍后")}, 0) == 0
 }
 
+// askUnofficialDesktop 第三方构建通道仅 macOS Intel 启用，Windows 直接视为取消（不应被调用）。
+func askUnofficialDesktop(officialVersion, unofficialVersion string) int {
+	return unofficialDialogCancel
+}
+
 // askStartService 官方桌面端不可用、启动方式回退 Web UI 时的询问：是否现在启动后台服务。
 // 不静默拉起：desktop 形态下用户并没有在用网页端，服务要不要起由用户决定。
 func askStartService() bool {
@@ -1541,7 +1546,7 @@ func askStopServiceForDrift() bool {
 // 返回 "install"（安装桌面端）/ "web"（改用 Web UI）/ "keep"（保持现状）。
 func askLaunchTargetDesktopMissing() string {
 	msg := T("启动方式设置为 Desktop UI，但本机未检测到官方桌面端。\n\n可以现在安装官方桌面端，或改用托盘自带的 Web UI。")
-	switch runModernDialog(appName, msg, []string{T("安装桌面端"), T("改用 Web UI"), T("保持现状")}, 0) {
+	switch runModernDialog(appName, msg, []string{T("安装桌面端"), T("改用 Web UI"), T("保持现状")}, 1) {
 	case 0:
 		return "install"
 	case 1:

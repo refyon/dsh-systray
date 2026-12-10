@@ -618,3 +618,130 @@ func TestPickNpmLatest(t *testing.T) {
 		}
 	}
 }
+
+// TestParseGitHubCommitSHA 兼容单提交对象与提交列表两种响应（私有仓/固定 ref 走对象）。
+func TestParseGitHubCommitSHA(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{`{"sha":"abc1234567"}`, "abc1234567", true},
+		{`[{"sha":"def9876543"}]`, "def9876543", true},
+		{`{"message":"Not Found"}`, "", false},
+		{`[]`, "", false},
+		{``, "", false},
+	}
+	for _, c := range cases {
+		got, ok := parseGitHubCommitSHA([]byte(c.in))
+		if got != c.want || ok != c.ok {
+			t.Fatalf("parseGitHubCommitSHA(%q) = (%q,%v), want (%q,%v)", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// TestPluginUpdateArgsPinnedCommitAdvances 固定提交 spec 的更新必须前进到默认分支最新提交，
+// 而不是在旧提交上重装（pnpm update 对 #<sha> 无效）。
+func TestPluginUpdateArgsPinnedCommitAdvances(t *testing.T) {
+	prevMirror, prevResolve, prevUsable := mirrorBase, resolveGitHubCommitFn, mirrorTarballUsableFn
+	t.Cleanup(func() {
+		mirrorBase, resolveGitHubCommitFn, mirrorTarballUsableFn = prevMirror, prevResolve, prevUsable
+	})
+
+	const sha = "119d387225dce0433a372352e23a4b38c1a7c913"
+	resolveGitHubCommitFn = func(owner, repo, ref string) (string, error) {
+		if owner != "refyon" || repo != "restrict-discipline" || ref != "" {
+			t.Fatalf("更新固定提交应解析默认分支（ref 为空），got owner=%q repo=%q ref=%q", owner, repo, ref)
+		}
+		return sha, nil
+	}
+	pinned := PluginRow{
+		Name:   "restrict-discipline",
+		Source: "github",
+		Spec:   "github:refyon/restrict-discipline#e40c568e37e74aee638f10f926b06929a5c6b5f4",
+	}
+
+	mirrorBase = ""
+	args, err := pluginUpdateArgs(pinned, "2.2.1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "add github:refyon/restrict-discipline#" + sha; strings.Join(args, " ") != want {
+		t.Fatalf("pinned update args = %v, want %q", args, want)
+	}
+
+	mirrorBase = "https://m.example.com"
+	mirrorTarballUsableFn = func(string) bool { return true }
+	args, err = pluginUpdateArgs(pinned, "2.2.1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "add https://m.example.com/p/refyon/restrict-discipline/tar.gz/" + sha; strings.Join(args, " ") != want {
+		t.Fatalf("pinned update via mirror args = %v, want %q", args, want)
+	}
+
+	// 私有仓 /p/ 通道 401：回退 github: spec。
+	mirrorTarballUsableFn = func(string) bool { return false }
+	args, err = pluginUpdateArgs(pinned, "2.2.1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "add github:refyon/restrict-discipline#" + sha; strings.Join(args, " ") != want {
+		t.Fatalf("pinned update when mirror unauthorized args = %v, want %q", args, want)
+	}
+
+	// 解析失败（无凭据/网络）时退回无 ref 的 add，让 pnpm 重新解析默认分支。
+	mirrorBase = ""
+	resolveGitHubCommitFn = func(owner, repo, ref string) (string, error) {
+		return "", errors.New("no auth")
+	}
+	args, err = pluginUpdateArgs(pinned, "2.2.1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "add github:refyon/restrict-discipline"; strings.Join(args, " ") != want {
+		t.Fatalf("pinned fallback args = %v, want %q", args, want)
+	}
+}
+
+// TestPluginUpdateArgsGitHubBranchUnchanged 非固定 ref（分支/tag）仍走原有 update 语义。
+func TestPluginUpdateArgsGitHubBranchUnchanged(t *testing.T) {
+	prevMirror := mirrorBase
+	t.Cleanup(func() { mirrorBase = prevMirror })
+	mirrorBase = ""
+	args, err := pluginUpdateArgs(PluginRow{
+		Name:   "p",
+		Source: "github",
+		Spec:   "github:owner/repo#main",
+	}, "1.0.0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(args, " ") != "update p" {
+		t.Fatalf("branch spec args = %v, want [update p]", args)
+	}
+}
+
+// TestMirrorTarballUsable 中转 tarball 探活：200/206 视为可用，401（MIRROR_TOKEN 加固）视为不可用。
+func TestMirrorTarballUsable(t *testing.T) {
+	cases := []struct {
+		code int
+		want bool
+	}{
+		{http.StatusOK, true},
+		{http.StatusPartialContent, true},
+		{http.StatusUnauthorized, false},
+		{http.StatusNotFound, false},
+	}
+	for _, c := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(c.code)
+			_, _ = w.Write([]byte("x"))
+		}))
+		got := mirrorTarballUsable(srv.URL + "/p/o/r/tar.gz/abc1234")
+		srv.Close()
+		if got != c.want {
+			t.Fatalf("status %d: usable=%v, want %v", c.code, got, c.want)
+		}
+	}
+}

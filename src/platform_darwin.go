@@ -1217,6 +1217,32 @@ func askLaunchDesktopInstaller(running bool) bool {
 	return strings.Contains(out, launch)
 }
 
+// askUnofficialDesktop 下载第三方构建前的确认：默认按钮是「改用官方版本」，
+// 取消返回 unofficialDialogCancel；用户拒绝时不下载第三方版本，由调用方回退官方候选。
+func askUnofficialDesktop(officialVersion, unofficialVersion string) int {
+	officialLabel := T("改用官方版本")
+	installLabel := T("下载第三方构建")
+	cancelLabel := T("取消")
+	if strings.TrimSpace(officialVersion) == "" {
+		officialVersion = "—"
+	}
+	msg := TF(T("官方已停止 Intel Mac 版本更新（官方 Intel 最新为 %s），第三方自动构建提供了更新的版本 %s。是否下载第三方构建？"),
+		officialVersion, unofficialVersion)
+	script := fmt.Sprintf(`display dialog "%s" with title "%s" buttons {%q, %q, %q} default button %q cancel button %q`,
+		escapeAppleScript(msg), appName, officialLabel, installLabel, cancelLabel, officialLabel, cancelLabel)
+	out, err := runAppleScript(script)
+	if err != nil {
+		return unofficialDialogCancel
+	}
+	if strings.Contains(out, installLabel) {
+		return unofficialDialogInstall
+	}
+	if strings.Contains(out, officialLabel) {
+		return unofficialDialogOfficial
+	}
+	return unofficialDialogCancel
+}
+
 // askStartService 官方桌面端不可用、启动方式回退 Web UI 时的询问：是否现在启动后台服务。
 // 不静默拉起：desktop 形态下用户并没有在用网页端，服务要不要起由用户决定。
 func askStartService() bool {
@@ -1251,7 +1277,7 @@ func askLaunchTargetDesktopMissing() string {
 	msg := T("启动方式设置为 Desktop UI，但本机未检测到官方桌面端。\n\n可以现在安装官方桌面端，或改用托盘自带的 Web UI。")
 	install, useWeb, keep := T("安装桌面端"), T("改用 Web UI"), T("保持现状")
 	script := fmt.Sprintf(`display dialog "%s" with title "%s" buttons {%q, %q, %q} default button %q`,
-		escapeAppleScript(msg), appName, keep, useWeb, install, install)
+		escapeAppleScript(msg), appName, keep, useWeb, install, useWeb)
 	out, err := runAppleScript(script)
 	if err != nil {
 		return "keep"

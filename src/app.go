@@ -278,6 +278,9 @@ func saveCurrentConfig() {
 	saveConfig(currentConfig())
 }
 
+// persistConfigFn 配置落盘入口（单测可替换，避免启动方式漂移用例改写用户真实 config.json）。
+var persistConfigFn = saveCurrentConfig
+
 func (a *App) SetAutostart(on bool) {
 	logUI("设置开机自启动", map[bool]string{true: "开启", false: "关闭"}[on])
 	setAutostartOn(on)
@@ -985,18 +988,30 @@ func (a *App) GetResetVersions() ResetVersionInfo {
 				Default: "0.2.0-rc.2"}
 		}
 		locals := scanLocalDesktopInstallers()
+		feedURL := strings.TrimSpace(info.FeedURL)
+		if feedURL == "" {
+			// 第三方构建没有 app-update.yml：重置要换回官方版本，用平台兜底源取官方最新版本。
+			feedURL = desktopFeedURL("", "", runtime.GOOS, runtime.GOARCH)
+		}
 		feedVersion := ""
 		note := ""
-		if feed, err := fetchDesktopFeed(info.FeedURL); err == nil {
+		if feed, err := fetchDesktopFeed(feedURL); err == nil {
 			feedVersion = feed.Version
 		} else {
 			note = "无法获取官方更新源版本：" + err.Error()
 		}
-		opts, def := buildDesktopResetOptions(feedVersion, info.Version, locals)
+		// 第三方构建的版本在官方源里不存在，不能作为「同版本重装」候选。
+		currentForOptions := info.Version
+		if info.Origin == desktopOriginUnofficial {
+			currentForOptions = ""
+		}
+		opts, def := buildDesktopResetOptions(feedVersion, currentForOptions, locals)
 		out := ResetVersionInfo{Form: "desktop", Current: info.Version, Options: opts, Default: def}
 		switch {
 		case len(opts) == 0:
 			out.Note = "没有可用的重装版本：官方更新源不可达，且本机没有已下载的安装包。\n请检查网络，或用「选择本地安装包」指定本机已有的官方安装包。"
+		case info.Origin == desktopOriginUnofficial:
+			out.Note = TF(T("当前安装的是第三方构建（非官方）。重置将从官方源下载并覆盖为官方版本 %s；如需回到第三方构建，请在「更新桌面端」中确认。"), withV(def))
 		case note != "":
 			out.Note = note + "\n本机已有安装包的版本仍可离线重装。"
 		case def != "" && def != info.Version:

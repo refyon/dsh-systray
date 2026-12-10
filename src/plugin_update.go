@@ -1260,12 +1260,39 @@ func pluginUpdateArgs(row PluginRow, target, registry string) ([]string, error) 
 		}
 		return []string{"add", row.Name + "@" + target, "--registry", registry}, nil
 	case "github":
+		owner, repo, ref, hasRepo := githubRepoRefFromSpec(row.Spec)
+		// 旧安装可能把 spec 钉在具体提交上（github:o/r#<sha>）：pnpm update 只会在同一提交上
+		// 重装，永远到不了新版本。更新语义必须先解析默认分支最新提交，再用 add 重写 spec。
+		if hasRepo && isPinnedCommitRef(ref) {
+			sha, rerr := resolveGitHubCommitFn(owner, repo, "")
+			if rerr == nil && sha != "" {
+				if mirrorBase != "" {
+					spec := mirrorTarballURL(owner, repo, sha)
+					if mirrorTarballUsableFn(spec) {
+						log.Printf("plugin update: %s advanced pinned spec via mirror tarball %s", row.Name, spec)
+						return []string{"add", spec}, nil
+					}
+					log.Printf("plugin update: mirror tarball %s requires auth, fallback to github spec", spec)
+				}
+				spec := "github:" + owner + "/" + repo + "#" + sha
+				log.Printf("plugin update: %s advanced pinned spec to %s", row.Name, spec)
+				return []string{"add", spec}, nil
+			}
+			log.Printf("plugin update: resolve latest commit for %s failed: %v; fallback to default branch", row.Name, rerr)
+			// 解析失败：无 ref 的 add 让 pnpm 重新解析默认分支；固定提交下 update 无效。
+			if !strings.Contains(row.Spec, "/tar.gz/") {
+				return []string{"add", "github:" + owner + "/" + repo}, nil
+			}
+		}
 		// 自建中转 Worker：把 github: spec 改成 `<base>/p/<owner>/<repo>/tar.gz/<sha>`——
 		// 国内直连 codeload 实测 0.2 Mbps，走 Cloudflare 边缘 9-12 Mbps（本机实测）。
 		// 解析不出（无 gh 凭据 / 网络失败 / repo 不可见）时退回原生 pnpm update。
 		if spec, err := mirrorTarballSpec(row.Spec); err == nil && spec != "" {
-			log.Printf("plugin update: %s via mirror tarball %s", row.Name, spec)
-			return []string{"add", spec}, nil
+			if mirrorTarballUsableFn(spec) {
+				log.Printf("plugin update: %s via mirror tarball %s", row.Name, spec)
+				return []string{"add", spec}, nil
+			}
+			log.Printf("plugin update: mirror tarball %s requires auth, fallback to pnpm update", spec)
 		} else if err != nil {
 			log.Printf("plugin update: mirror tarball for %s unavailable: %v", row.Name, err)
 		}
@@ -1280,6 +1307,30 @@ var mirrorBase string
 
 // specGitHubRepoRefRe 从显式 github: spec 里取 owner/repo 与可选 ref。
 var specGitHubRepoRefRe = regexp.MustCompile(`(?i)^github:([^/#\s]+)/([^/#\s]+?)(?:\.git)?(?:#([^\s]+))?$`)
+
+// pinnedCommitRefRe 固定提交 ref（7–40 位十六进制）：更新时应忽略它并解析默认分支最新提交。
+var pinnedCommitRefRe = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
+
+func isPinnedCommitRef(ref string) bool {
+	return pinnedCommitRefRe.MatchString(strings.TrimSpace(ref))
+}
+
+// githubRepoRefFromSpec 从 github: spec 或已改写的中转 tarball 地址取 owner/repo/ref。
+func githubRepoRefFromSpec(spec string) (owner, repo, ref string, ok bool) {
+	if m := specGitHubRepoRefRe.FindStringSubmatch(strings.TrimSpace(spec)); m != nil {
+		return m[1], m[2], m[3], true
+	}
+	if o, r, _, ok := parseMirrorTarballURL(spec); ok {
+		return o, r, "", true
+	}
+	return "", "", "", false
+}
+
+// resolveGitHubCommitFn 解析提交的实现（单测可替换，避免联网）。
+var resolveGitHubCommitFn = resolveGitHubCommit
+
+// mirrorTarballUsableFn 中转 tarball 探活实现（单测可替换，避免联网）。
+var mirrorTarballUsableFn = mirrorTarballUsable
 
 // mirrorTarballSpec 把 GitHub 来源 spec（github:owner/repo[#ref]）或已改写过的
 // `<base>/p/...` 地址解析为「固定 commit 的中转 tarball 地址」。
@@ -1315,6 +1366,24 @@ func mirrorTarballSpec(spec string) (string, error) {
 // mirrorTarballURL 组装中转 Worker 的私有仓 tarball 地址（commit SHA 不可变，便于缓存）。
 func mirrorTarballURL(owner, repo, sha string) string {
 	return fmt.Sprintf("%s/p/%s/%s/tar.gz/%s", mirrorBase, owner, repo, sha)
+}
+
+// mirrorTarballUsable 探测中转 tarball 是否可匿名访问：/p/ 私有通道启用 MIRROR_TOKEN 后，
+// 未带请求头的访问会 401——此时回退 github: spec（git 凭据由 pnpm tokenHelper 提供）。
+func mirrorTarballUsable(rawURL string) bool {
+	req, err := http.NewRequest("GET", strings.TrimSpace(rawURL), nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "dsh-systray/"+appVersion)
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := newHTTPClient(5 * time.Second).Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<10))
+	return resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent
 }
 
 // mirrorTarballURLRe 匹配中转 tarball 地址：<base>/p/<owner>/<repo>/tar.gz/<sha>。
@@ -1363,13 +1432,27 @@ func resolveGitHubCommit(owner, repo, ref string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("解析 %s/%s 的提交失败：%w", owner, repo, err)
 	}
-	var commits []struct {
+	if sha, ok := parseGitHubCommitSHA(body); ok {
+		return sha, nil
+	}
+	return "", fmt.Errorf("解析 %s/%s 的提交失败：响应不含 commit", owner, repo)
+}
+
+// parseGitHubCommitSHA 兼容两种 GitHub 响应：单提交对象（/commits/<ref>）与提交列表（/commits）。
+func parseGitHubCommitSHA(body []byte) (string, bool) {
+	var single struct {
 		SHA string `json:"sha"`
 	}
-	if json.Unmarshal(body, &commits) != nil || len(commits) == 0 || commits[0].SHA == "" {
-		return "", fmt.Errorf("解析 %s/%s 的提交失败：响应不含 commit", owner, repo)
+	if json.Unmarshal(body, &single) == nil && single.SHA != "" {
+		return single.SHA, true
 	}
-	return commits[0].SHA, nil
+	var list []struct {
+		SHA string `json:"sha"`
+	}
+	if json.Unmarshal(body, &list) == nil && len(list) > 0 && list[0].SHA != "" {
+		return list[0].SHA, true
+	}
+	return "", false
 }
 
 // noteBuildScriptWarning github 类插件更新依赖其 prepare 构建脚本（pnpm ≥10 会受

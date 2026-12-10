@@ -156,6 +156,9 @@ type appConfig struct {
 	// LaunchMismatchAck 用户就「启动方式偏好与实机不符」选择「保持现状」时记下的偏好值：
 	// 同一偏好不再重复询问（用户显式改动启动方式时清除）。见 launchTargetMismatch。
 	LaunchMismatchAck string `json:"launchMismatchAck,omitempty"`
+	// DesktopUnofficialFeed 第三方桌面端构建更新源（仅 macOS Intel 生效）：空 = 内置 fork feed；
+	// off/none = 关闭第三方通道；其它值 = 自建 feed。见 desktop_unofficial.go。
+	DesktopUnofficialFeed string `json:"desktopUnofficialFeed,omitempty"`
 }
 
 // pendingPluginOp 一条待应用插件变更的持久化形态（config.json）。
@@ -282,6 +285,9 @@ func applyConfigFile(cfg *appConfig, path string) {
 	if v := strings.TrimSpace(f.LaunchMismatchAck); v != "" {
 		cfg.LaunchMismatchAck = v
 	}
+	if v := strings.TrimSpace(f.DesktopUnofficialFeed); v != "" {
+		cfg.DesktopUnofficialFeed = v
+	}
 }
 
 func loadConfig() appConfig {
@@ -351,29 +357,30 @@ var accountAPIBaseGlobal string
 // trustedHosts 与待应用插件变更。集中一处后新增字段不会再漏（proxy 即借此接入）。
 func currentConfig() appConfig {
 	return appConfig{
-		Port:                 port,
-		HarnessDir:           harnessDir,
-		StartupTimeoutSec:    int(startupTimeout / time.Second),
-		UpdateMirror:         updateMirrorOverride,
-		MirrorBase:           mirrorBase,
-		HarnessPrerelease:    harnessPrereleaseOverride,
-		Language:             langPref,
-		TrustedHosts:         trustedHosts,
-		AccountAPIBase:       accountAPIBaseGlobal,
-		Proxy:                proxyConfigValueOf(),
-		PendingPluginOps:     pluginPendingOps(),
-		LaunchTarget:         launchTargetPref,
-		LaunchMismatchAck:    launchMismatchAck,
-		SyncProvider:         syncProviderPref,
-		SyncOneDriveClientID: syncOneDriveClientID,
-		SyncOneDriveTenant:   syncOneDriveTenant,
-		SyncOneDriveRedirect: syncOneDriveRedirect,
-		SyncCloudflareURL:    syncCloudflareURL,
-		SyncAccountID:        syncAccountID,
-		SyncAccountName:      syncAccountName,
-		SyncAccountEmail:     syncAccountEmail,
-		SyncLegacyPending:    syncV2LegacyCleanupPending.Load(),
-		SyncDeviceID:         syncDeviceID,
+		Port:                  port,
+		HarnessDir:            harnessDir,
+		StartupTimeoutSec:     int(startupTimeout / time.Second),
+		UpdateMirror:          updateMirrorOverride,
+		MirrorBase:            mirrorBase,
+		HarnessPrerelease:     harnessPrereleaseOverride,
+		Language:              langPref,
+		TrustedHosts:          trustedHosts,
+		AccountAPIBase:        accountAPIBaseGlobal,
+		Proxy:                 proxyConfigValueOf(),
+		PendingPluginOps:      pluginPendingOps(),
+		LaunchTarget:          launchTargetPref,
+		LaunchMismatchAck:     launchMismatchAck,
+		DesktopUnofficialFeed: desktopUnofficialFeedOverride,
+		SyncProvider:          syncProviderPref,
+		SyncOneDriveClientID:  syncOneDriveClientID,
+		SyncOneDriveTenant:    syncOneDriveTenant,
+		SyncOneDriveRedirect:  syncOneDriveRedirect,
+		SyncCloudflareURL:     syncCloudflareURL,
+		SyncAccountID:         syncAccountID,
+		SyncAccountName:       syncAccountName,
+		SyncAccountEmail:      syncAccountEmail,
+		SyncLegacyPending:     syncV2LegacyCleanupPending.Load(),
+		SyncDeviceID:          syncDeviceID,
 	}
 }
 
@@ -634,6 +641,18 @@ func checkLaunchTargetDrift() {
 	}
 	switch {
 	case prev == launchTargetDesktop && cur == launchTargetWeb:
+		// 桌面端被卸载：把「Desktop UI」偏好降级为自动检测。否则下次启动会弹「未检测到桌面端」，
+		// 且该弹窗默认按钮是「安装桌面端」——会在用户只想卸载时再次下载并打开安装镜像
+		//（2026-12-10 用户反馈：卸载后自动打开了镜像安装窗口）。
+		if normalizeLaunchTarget(launchTargetPref) == launchTargetDesktop {
+			launchTargetPref = launchTargetAuto
+			launchMismatchAck = ""
+			rememberLaunchTargetBaseline()
+			persistConfigFn()
+			refreshTrayTexts()
+			log.Printf("[launch] desktop app removed: launch target degraded to auto")
+			logUI("桌面端已被卸载", "启动方式已改为自动检测")
+		}
 		if !launchDriftAsked.CompareAndSwap(false, true) {
 			return
 		}
@@ -715,6 +734,7 @@ func main() {
 	// 启动方式：auto（默认，按是否装了官方桌面端解析）/ web / desktop；见 desktop_app.go。
 	launchTargetPref = normalizeLaunchTarget(cfg.LaunchTarget)
 	launchMismatchAck = strings.TrimSpace(cfg.LaunchMismatchAck)
+	desktopUnofficialFeedOverride = strings.TrimSpace(cfg.DesktopUnofficialFeed)
 	// 语言：config 未写 language（旧版本升级 / 全新安装）默认简体中文，避免旧用户升级后
 	// 因「跟随系统」检测到英文系统语言而整体变英文（0.8.0 升级反馈）；显式 auto/zh/en 按选择生效。
 	langPref = "zh"

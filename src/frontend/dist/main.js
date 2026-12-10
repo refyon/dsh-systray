@@ -201,6 +201,16 @@ const I18N_DYN = {
   "正在检查更新…": "Checking for updates…",
   "检查失败：{0}": "Check failed: {0}",
   "有新版本 {0}": "New version {0} available",
+  "有新版本 {0}（{1}）": "New version {0} ({1})",
+  "安装桌面端": "Install Desktop app",
+  "正在查询最新版本": "Checking the latest version",
+  "官方已停止 Intel Mac 版本更新（官方 Intel 最新为 {0}），第三方自动构建已更新到 {1}。": "Official Intel Mac builds have stopped updating (latest official Intel version: {0}); the third-party automated build has reached {1}.",
+  "下载第三方构建": "Download third-party build",
+  "改用官方版本": "Use the official version",
+  "在 GitHub 查看构建详情": "View build details on GitHub",
+  "获取桌面端安装包信息失败：": "Failed to get Desktop installer information: ",
+  "非官方构建": "Unofficial build",
+  "非官方构建内置引擎": "Engine bundled in the unofficial build",
   "已是最新（当前 {0}）": "Up to date (current {0})",
   "已是最新版本（{0}）": "Already on the latest version ({0})",
   "后台服务：运行中": "Background service: running",
@@ -787,7 +797,11 @@ function applyLaunchMode(cfg) {
   if (hup) hup.textContent = desktop ? tr("更新桌面端") : tr("更新 Harness");
   // 版本行副标题：desktop 下说明版本来自桌面端内置引擎（其它情况由静态层自动还原）
   const hsub = $("harness-ver-sub");
-  if (hsub && desktop) hsub.textContent = tr("官方桌面端内置引擎");
+  if (hsub && desktop) {
+    hsub.textContent = state.cfg && state.cfg.desktopOrigin === "unofficial"
+      ? tr("非官方构建内置引擎")
+      : tr("官方桌面端内置引擎");
+  }
   // 开机自启动说明：desktop 形态下不启动后台服务，文案随之调整
   const asub = $("autostart-sub");
   if (asub) asub.textContent = desktop ? tr("登录后自动启动托盘并常驻；Desktop UI 不启动后台服务") : tr("登录后自动启动后台服务并常驻托盘");
@@ -846,6 +860,7 @@ async function refreshDesktopCard() {
       desktopRunning: !!d.running,
       desktopChannel: d.channel || "",
       desktopFeedURL: d.feedURL || "",
+      desktopOrigin: d.origin || "",
     });
     card.classList.toggle("hidden", !state.cfg.desktopInstalled || state.cfg.launchResolved !== "desktop");
     // 「安装桌面端」入口与安装状态互斥（刚装完/刚卸载即时反映，不必等下一次 GetConfig）
@@ -857,6 +872,7 @@ async function refreshDesktopCard() {
       return;
     }
     const parts = [vtag(state.cfg.desktopVersion) || "—", state.cfg.desktopRunning ? tr("运行中") : tr("未运行")];
+    if (state.cfg.desktopOrigin === "unofficial") parts.push(tr("非官方构建"));
     if (state.cfg.desktopChannel) parts.push(fmt("更新通道 {0}", state.cfg.desktopChannel));
     $("dt-sub").textContent = parts.join(" · ");
     $("dt-path").textContent = state.cfg.desktopPath || "—";
@@ -1086,17 +1102,60 @@ function wireGeneral() {
     if (!ok) $("svc-sub").textContent = tr("重启失败，请查看日志");
     setTimeout(() => { $("btn-restart").disabled = false; refreshService(); }, 2000);
   });
-  // 「安装桌面端」：下载官方安装包并启动安装向导（进度走 splash，可取消）
+  // 「安装桌面端」：先查询官方/第三方版本（期间显示轻量弹层）。
+  // 官方已是最新 → 直接下载；第三方更新 → 说明原因并给出 GitHub 构建详情链接，由用户选择。
   const btnInstallDesktop = $("btn-install-desktop");
   if (btnInstallDesktop) {
     btnInstallDesktop.addEventListener("click", async () => {
+      const a = bindings();
+      if (!a) return;
       btnInstallDesktop.disabled = true;
       try {
-        await bindings().InstallDesktopApp();
+        showModalLoading(tr("安装桌面端"), tr("正在查询最新版本"));
+        let plan;
+        try {
+          plan = await a.GetDesktopInstallPlan();
+        } catch (e) {
+          plan = { error: (e && e.message) ? e.message : String(e) };
+        }
+        if (!plan || plan.error) {
+          closeModal();
+          await infoDialog(tr("安装桌面端"), (plan && plan.error) || tr("获取桌面端安装包信息失败："), tr("确定"));
+          return;
+        }
+        if (plan.selected !== "unofficial") {
+          closeModal();
+          await a.InstallDesktopAppFrom("official");
+          return;
+        }
+        const officialVer = vtag(plan.officialVersion) || "—";
+        const unofficialVer = vtag(plan.unofficialVersion) || "—";
+        const msg = fmt("官方已停止 Intel Mac 版本更新（官方 Intel 最新为 {0}），第三方自动构建已更新到 {1}。", officialVer, unofficialVer);
+        const choice = await confirmDialog3(
+          tr("安装桌面端"), msg, tr("下载第三方构建"), tr("改用官方版本"),
+          { link: { url: plan.sourceUrl, label: tr("在 GitHub 查看构建详情") }, okClass: "btn btn-primary" },
+        );
+        if (choice === "cancel") return;
+        await a.InstallDesktopAppFrom(choice === "ok" ? "unofficial" : "official");
       } catch (e) {
         console.error("InstallDesktopApp", e);
+        closeModal();
       } finally {
         setTimeout(() => { btnInstallDesktop.disabled = false; refreshDesktopCard(); }, 1500);
+      }
+    });
+  }
+  // 弹层里的构建详情链接：交给系统浏览器打开（Wails 运行时；webview 内不导航）
+  const modalLink = $("modal-link");
+  if (modalLink) {
+    modalLink.addEventListener("click", (e) => {
+      e.preventDefault();
+      const url = modalLink.getAttribute("href") || "";
+      if (!url || url === "#") return;
+      try {
+        window.runtime.BrowserOpenURL(url);
+      } catch (err) {
+        console.error("BrowserOpenURL", err);
       }
     });
   }
@@ -1409,7 +1468,7 @@ async function runModuleCheck(which) {
     }
     // 检查结果只给结论（不再附详细说明），细节看下方版本号与日志
     if (m.hasUpdate) {
-      setModuleCheck(which, msg("有新版本 {0}", vtag(m.latest)), "ok");
+      setModuleCheck(which, m.note ? msg("有新版本 {0}（{1}）", vtag(m.latest), m.note) : msg("有新版本 {0}", vtag(m.latest)), "ok");
       upBtn.classList.remove("hidden");
     } else {
       setModuleCheck(which, msg("已是最新（当前 {0}）", vtag(m.current || m.latest) || "—"), "");
@@ -2648,6 +2707,7 @@ function wireEvents() {
   // 语言切换：Go 已持久化并更新 curLang；此处就地双向切换（静态层快照还原 + 动态块重渲染 +
   // 页标题/下拉同步），不再整页 reload（reload 后 init 无条件显示 splash，设置视图仅由
   // splash:done / ui:show-settings 事件驱动出现，语言切换后会永久卡在 splash）。
+  EventsOn("launch:changed", () => { refreshConfig(); refreshService(); refreshDesktopCard(); });
   EventsOn("lang:changed", (d) => {
     if (!d) return;
     if (state.cfg) { state.cfg.language = d.pref; state.cfg.curLang = d.curLang; }
@@ -2900,10 +2960,14 @@ function wireSplashCancel() {
  *  - skipLabel 提供时显示中间按钮「跳过（保留现有）」；
  *  - 点「取消」或遮罩外不会执行任何动作，返回 'cancel'（调用方必须直接 return）。
  */
-function confirmDialog3(title, msg, okLabel, skipLabel) {
+function confirmDialog3(title, msg, okLabel, skipLabel, opts) {
   return new Promise((resolve) => {
     // 文案存模板：弹层开着时切换语言，renderModalTexts 能把标题/正文/按钮一起换成新语言
-    state.modal = { title, msg, okLabel, skipLabel: skipLabel || "" };
+    state.modal = {
+      title, msg, okLabel, skipLabel: skipLabel || "",
+      link: (opts && opts.link) || null,
+      okClass: (opts && opts.okClass) || "",
+    };
     renderModalTexts();
     $("modal").classList.remove("hidden");
     const done = (val) => {
@@ -2930,12 +2994,38 @@ function renderModalTexts() {
   if (!m) return;
   $("modal-title").textContent = tr(m.title) || tr("确认操作");
   $("modal-msg").textContent = tr(m.msg) || "";
-  $("modal-ok").textContent = tr(m.okLabel) || tr("确定");
+  // loading：查询期间的轻量弹层，只留标题与说明，不出现任何按钮/链接
+  const loading = !!m.loading;
+  const okBtn = $("modal-ok");
+  okBtn.className = m.okClass || "btn btn-danger";
+  okBtn.classList.toggle("hidden", loading);
+  if (!loading) okBtn.textContent = tr(m.okLabel) || tr("确定");
   // 纯告知弹层隐藏「取消」（否则用户会以为能取消掉这次提示）
-  $("modal-cancel").classList.toggle("hidden", !!m.hideCancel);
+  $("modal-cancel").classList.toggle("hidden", loading || !!m.hideCancel);
   const skipBtn = $("modal-skip");
-  skipBtn.classList.toggle("hidden", !m.skipLabel);
+  skipBtn.classList.toggle("hidden", loading || !m.skipLabel);
   if (m.skipLabel) skipBtn.textContent = tr(m.skipLabel);
+  const link = $("modal-link");
+  if (link) {
+    link.classList.toggle("hidden", loading || !m.link);
+    if (m.link) {
+      link.href = m.link.url || "#";
+      link.textContent = tr(m.link.label) || m.link.url || "";
+    }
+  }
+}
+
+/** showModalLoading 查询期间的轻量弹层：只显示标题与说明，不出现任何按钮。 */
+function showModalLoading(title, msg) {
+  state.modal = { title, msg, loading: true };
+  renderModalTexts();
+  $("modal").classList.remove("hidden");
+}
+
+/** closeModal 关闭通用确认弹层（查询失败/无需确认时直接收起，不触发任何动作）。 */
+function closeModal() {
+  $("modal").classList.add("hidden");
+  state.modal = null;
 }
 
 /** 显示双按钮确认弹层（兼容既有调用），返回 Promise<boolean>（确定 true / 取消 false）。 */
