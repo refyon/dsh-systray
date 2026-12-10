@@ -202,6 +202,10 @@ const I18N_DYN = {
   "检查失败：{0}": "Check failed: {0}",
   "有新版本 {0}": "New version {0} available",
   "安装桌面端": "Install Desktop app",
+  "{0}（第三方构建）": "{0} (third-party build)",
+  "正在重置第三方桌面端…": "Resetting the third-party Desktop app…",
+  "正在重置第三方桌面端到 {0}…": "Resetting the third-party Desktop app to {0}…",
+  "注意：所选为第三方构建（非官方），请确认来源可信；重置后将安装该版本。": "Note: this is a third-party (unofficial) build; make sure the source is trustworthy. The reset will install this version.",
   "正在查询最新版本": "Checking the latest version",
   "官方已停止 Intel Mac 版本更新（官方 Intel 最新为 {0}），第三方自动构建已更新到 {1}。": "Official Intel Mac builds have stopped updating (latest official Intel version: {0}); the third-party automated build has reached {1}.",
   "下载第三方构建": "Download third-party build",
@@ -367,6 +371,10 @@ const I18N_DYN = {
   "更新 DeepSeek Harness？": "Update DeepSeek Harness?",
   "更新期间服务会短暂重启，失败会自动回退。确认开始更新吗？": "The service restarts briefly and failures auto-rollback. Start now?",
   "更新官方桌面端？": "Update the official Desktop app?",
+  "检查桌面端更新失败：{0}": "Failed to check for Desktop app updates: {0}",
+  "检查桌面端更新失败": "Failed to check for Desktop app updates.",
+  "将下载官方安装包（校验后）并启动安装向导；桌面端正在运行时将自动退出。确认开始吗？": "The official installer will be downloaded (verified) and the installer will open; the Desktop app will be closed automatically if running. Start now?",
+  "桌面端正在运行时会先自动退出。": "The Desktop app will be closed automatically if it is running.",
   "将下载官方安装包（校验后）并启动安装向导；桌面端正在运行时需先退出它。确认开始吗？": "The official installer is downloaded (and verified) and its wizard is started; the Desktop app must be closed first if it is running. Continue?",
   "尝试启用": "Try enabling",
 
@@ -1244,10 +1252,19 @@ function wireGeneral() {
     if (state.resetInfo && state.resetInfo.form === "desktop") {
       // desktop：本地安装包优先（非空时后端按它重装，忽略下拉的版本）
       const local = state.resetLocal && state.resetLocal.path ? state.resetLocal.path : "";
-      showSplash("startup", local
-        ? tr("正在重置官方桌面端…")
-        : (target ? fmt("正在重置官方桌面端到 {0}…", vtag(target)) : tr("正在重置官方桌面端…")));
-      await bindings().ResetDesktopApp(clearSessions, clearPlugins, target, local);
+      const opt = local ? null : (state.resetInfo.options || []).find((o) => o.version === target);
+      const thirdParty = !!(opt && opt.thirdParty);
+      const splashMsg = thirdParty
+        ? (target ? fmt("正在重置第三方桌面端到 {0}…", vtag(target)) : tr("正在重置第三方桌面端…"))
+        : (local
+          ? tr("正在重置官方桌面端…")
+          : (target ? fmt("正在重置官方桌面端到 {0}…", vtag(target)) : tr("正在重置官方桌面端…")));
+      showSplash("startup", splashMsg);
+      if (thirdParty) {
+        await bindings().ResetDesktopAppThirdParty(clearSessions, clearPlugins, target, local);
+      } else {
+        await bindings().ResetDesktopApp(clearSessions, clearPlugins, target, local);
+      }
       return;
     }
     showSplash("startup", target
@@ -1396,7 +1413,9 @@ function renderResetVersions() {
     let label = vtag(o.version);
     if (o.version === info.current) label = fmt("{0}（当前）", label);
     if (o.prerelease) label = fmt("{0}（预发布）", label);
+    if (o.thirdParty) label = fmt("{0}（第三方构建）", label);
     html += '<option value="' + o.version + '" data-pre="' + (o.prerelease ? "1" : "0") + '"' +
+      (o.thirdParty ? ' data-third="1"' : "") +
       (o.prerelease ? ' class="opt-pre"' : "") + ">" + label + "</option>";
   });
   const keepIdx = keep ? opts.findIndex((o) => o.version === keep) : -1;
@@ -1419,6 +1438,11 @@ function updateResetTargetWarn() {
   const sel = $("reset-target");
   const opt = sel && sel.options[sel.selectedIndex];
   const isPre = opt && opt.dataset && opt.dataset.pre === "1";
+  const isThird = opt && opt.dataset && opt.dataset.third === "1";
+  if (isThird) {
+    showResetTargetNote("注意：所选为第三方构建（非官方），请确认来源可信；重置后将安装该版本。");
+    return;
+  }
   if (!isPre) return; // 保留 loadResetVersions/renderResetVersions 写入的边界/降级说明
   showResetTargetNote("注意：所选为预发布版本，可能与已安装插件不兼容；若重置后服务无法启动，请查看日志。");
 }
@@ -1549,19 +1573,54 @@ function wireAbout() {
     showSplash("update", tr("正在准备更新…"));
   });
   // Harness 更新：确认后执行（进度走 splash，失败自动回退）。
-  // desktop 启动方式下更新的是官方桌面端（下载官方安装包 + 启动安装向导），措辞与后果都不同。
+  // desktop 启动方式下更新的是桌面端（官方/第三方构建），确认全部走内部弹层，不再弹系统对话框。
   $("btn-harness-update").addEventListener("click", async () => {
     const desktop = !!(state.cfg && state.cfg.launchResolved === "desktop");
-    const ok = await confirmDialog(
-      desktop ? "更新官方桌面端？" : "更新 DeepSeek Harness？",
-      desktop
-        ? "将下载官方安装包（校验后）并启动安装向导；桌面端正在运行时需先退出它。确认开始吗？"
-        : "更新期间服务会短暂重启，失败会自动回退。确认开始更新吗？",
-      "开始更新"
-    );
-    if (!ok) return;
     $("btn-harness-update").disabled = true;
-    await bindings().StartHarnessUpdate();
+    try {
+      if (!desktop) {
+        const ok = await confirmDialog("更新 DeepSeek Harness？", "更新期间服务会短暂重启，失败会自动回退。确认开始更新吗？", "开始更新");
+        if (ok) await bindings().StartHarnessUpdate();
+        return;
+      }
+      showModalLoading(tr("更新桌面端"), tr("正在查询最新版本"));
+      let plan = null;
+      try {
+        plan = await bindings().GetDesktopUpdatePlan();
+      } catch (e) {
+        closeModal();
+        await infoDialog(tr("更新桌面端"), fmt("检查桌面端更新失败：{0}", e && e.message ? e.message : e), tr("确定"));
+        return;
+      }
+      closeModal();
+      if (!plan || plan.error) {
+        await infoDialog(tr("更新桌面端"), (plan && plan.error) || tr("检查桌面端更新失败"), tr("确定"));
+        return;
+      }
+      if (plan.upToDate) {
+        await infoDialog(tr("更新桌面端"), fmt("已是最新版本（{0}）", vtag(plan.current || plan.latest) || "—"), tr("确定"));
+        return;
+      }
+      if (plan.useUnofficial) {
+        const msg = fmt("官方已停止 Intel Mac 版本更新（官方 Intel 最新为 {0}），第三方自动构建已更新到 {1}。", vtag(plan.official || "—"), vtag(plan.latest || "—"))
+          + "\n\n" + tr("桌面端正在运行时会先自动退出。");
+        const choice = await confirmDialog3(
+          tr("更新桌面端"), msg, tr("下载第三方构建"), tr("改用官方版本"),
+          { link: { url: plan.sourceUrl, label: tr("在 GitHub 查看构建详情") }, okClass: "btn btn-primary" },
+        );
+        if (choice === "ok") await bindings().StartDesktopUpdateFrom("unofficial");
+        else if (choice === "skip") await bindings().StartDesktopUpdateFrom("official");
+        return;
+      }
+      const ok = await confirmDialog(
+        tr("更新官方桌面端？"),
+        tr("将下载官方安装包（校验后）并启动安装向导；桌面端正在运行时将自动退出。确认开始吗？"),
+        tr("开始更新")
+      );
+      if (ok) await bindings().StartDesktopUpdateFrom("official");
+    } finally {
+      $("btn-harness-update").disabled = false;
+    }
   });
 
   // 插件过滤：输入防抖后重渲染（大量插件时快速定位）

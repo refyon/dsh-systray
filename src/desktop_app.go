@@ -530,6 +530,55 @@ func checkDesktopUpdate() ModuleUpdate {
 	return buildDesktopUpdateResult(info.Version, chosen, needConfirm)
 }
 
+// DesktopUpdatePlan 「更新桌面端」内部确认所需数据：官方/第三方候选、建议来源与是否已最新。
+// 前端用它画 dsh-systray 内部确认弹层，避免再走系统原生对话框。
+type DesktopUpdatePlan struct {
+	Installed       bool   `json:"installed"`
+	Current         string `json:"current"`
+	Official        string `json:"official,omitempty"`
+	OfficialError   string `json:"officialError,omitempty"`
+	Unofficial      string `json:"unofficial,omitempty"`
+	UnofficialError string `json:"unofficialError,omitempty"`
+	Latest          string `json:"latest,omitempty"`
+	UseUnofficial   bool   `json:"useUnofficial"`
+	UpToDate        bool   `json:"upToDate"`
+	SourceURL       string `json:"sourceUrl,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// GetDesktopUpdatePlan 查询桌面端更新候选，供前端内部弹层决定来源；
+// 与 StartDesktopUpdate 共用同一套候选解析逻辑。
+func (a *App) GetDesktopUpdatePlan() DesktopUpdatePlan {
+	info := desktopApp()
+	out := DesktopUpdatePlan{
+		Installed: info.Installed,
+		Current:   info.Version,
+		SourceURL: desktopUnofficialReleasesURL(desktopUnofficialFeedURL()),
+	}
+	if !info.Installed {
+		out.Error = "未检测到官方桌面端，无法检查桌面端更新。"
+		return out
+	}
+	official, officialErr, unofficial, unofficialErr := resolveDesktopCandidates(info)
+	out.Official = official.version()
+	if officialErr != nil {
+		out.OfficialError = officialErr.Error()
+	}
+	out.Unofficial = unofficial.version()
+	if unofficialErr != nil {
+		out.UnofficialError = unofficialErr.Error()
+	}
+	chosen, needConfirm, err := pickDesktopCandidate(official, officialErr, unofficial, unofficialErr)
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	out.Latest = chosen.version()
+	out.UseUnofficial = chosen.unofficial && needConfirm
+	out.UpToDate = !isNewerVersion(chosen.version(), info.Version)
+	return out
+}
+
 // StartDesktopUpdate 下载官方安装包并启动安装向导（desktop 启动方式下的「更新」）。
 // 只做「下载 + 交给安装向导」：安装位置、卸载登记与退出时机由桌面端自己的安装程序负责，
 // 本程序不替换其文件，也不强制结束正在运行的桌面端。
@@ -569,6 +618,12 @@ func (a *App) StartDesktopUpdate() {
 			return
 		}
 	}
+	launchDesktopUpdateCandidate(info, chosen, false)
+}
+
+// launchDesktopUpdateCandidate 启动下载/安装流程（来源已由调用方确认）。
+// autoQuit=true 时桌面端在运行则直接结束（内部弹层已告知），否则沿用原生询问。
+func launchDesktopUpdateCandidate(info desktopAppInfo, chosen desktopCandidate, autoQuit bool) {
 	action := "开始更新桌面端"
 	if chosen.unofficial {
 		action = "开始更新第三方桌面端构建"
@@ -578,7 +633,46 @@ func (a *App) StartDesktopUpdate() {
 		wruntime.WindowShow(appCtx)
 		ensureMainWindowForeground()
 	}
-	go runDesktopAppUpdate(info, chosen.feed, chosen.installerURL, chosen.hasSum)
+	go runDesktopAppUpdate(info, chosen.feed, chosen.installerURL, chosen.hasSum, autoQuit)
+}
+
+// StartDesktopUpdateFrom 设置页内部确认弹层后的更新入口：source = official | unofficial。
+// 与 StartDesktopUpdate 的区别只在于不再弹系统原生确认框。
+func (a *App) StartDesktopUpdateFrom(source string) {
+	source = strings.ToLower(strings.TrimSpace(source))
+	if pluginBatchRunning() {
+		showMessageBox("正在批量处理插件（更新/删除），请等待完成后再更新桌面端。", appName)
+		return
+	}
+	info := desktopApp()
+	if !info.Installed {
+		showMessageBox("未检测到官方桌面端，无法更新。", appName)
+		return
+	}
+	official, officialErr, unofficial, unofficialErr := resolveDesktopCandidates(info)
+	chosen, _, err := pickDesktopCandidate(official, officialErr, unofficial, unofficialErr)
+	if err != nil {
+		showMessageBox("检查桌面端更新失败：\n"+err.Error(), appName)
+		return
+	}
+	switch source {
+	case "official":
+		if officialErr != nil || !official.usable() {
+			showMessageBox("官方桌面端更新信息不可用，无法回退到官方版本。", appName)
+			return
+		}
+		chosen = official
+	case "unofficial":
+		if unofficialErr != nil || !unofficial.usable() {
+			showMessageBox("第三方桌面端更新信息不可用。", appName)
+			return
+		}
+		chosen = unofficial
+	}
+	if !isNewerVersion(chosen.version(), info.Version) {
+		return
+	}
+	launchDesktopUpdateCandidate(info, chosen, true)
 }
 
 // startDesktopInstallFlow 「安装桌面端」（启动方式询问里选安装，或未安装时的手动安装入口）：
@@ -636,7 +730,7 @@ func launchDesktopInstallCandidate(info desktopAppInfo, chosen desktopCandidate)
 		ensureMainWindowForeground()
 	}
 	// 未安装：info 只用于日志与「桌面端是否在运行」判定（Exe 为空时按进程名匹配，仍安全）。
-	go runDesktopAppUpdate(info, chosen.feed, chosen.installerURL, chosen.hasSum)
+	go runDesktopAppUpdate(info, chosen.feed, chosen.installerURL, chosen.hasSum, true)
 }
 
 // InstallDesktopAppFrom 设置页确认弹窗后的下载入口：source = official | unofficial。
@@ -698,7 +792,7 @@ func (a *App) InstallDesktopApp() {
 
 // runDesktopAppUpdate 下载安装包（进度走 splash，可取消）→ 校验 → 启动安装向导。
 // harnessOpBusy 与自身更新/harness 更新一致地在本流程内自持（与插件批处理互斥）。
-func runDesktopAppUpdate(info desktopAppInfo, feed desktopFeed, installerURL string, hasSum bool) {
+func runDesktopAppUpdate(info desktopAppInfo, feed desktopFeed, installerURL string, hasSum bool, autoQuit bool) {
 	splash := startSplash(T("正在下载桌面端安装包…"))
 	harnessOpBusy.Store(true)
 	defer harnessOpBusy.Store(false)
@@ -744,11 +838,19 @@ func runDesktopAppUpdate(info desktopAppInfo, feed desktopFeed, installerURL str
 	}
 
 	// 桌面端在运行会阻止安装（Windows 安装程序要求先退出；macOS 替换 .app 同样需要退出）。
-	// 强制结束可能中断用户正在跑的任务，因此只提示，由用户在桌面端托盘里自行退出。
 	running := desktopAppProcessRunning(info)
-	if running && !askLaunchDesktopInstaller(true) {
-		finishHarnessUpdate(splash, TF(T("安装包已下载：\n%s\n\n桌面端仍在运行，未启动安装程序。"), dest), true, "")
-		return
+	if running {
+		if autoQuit {
+			// 设置页内部确认弹层已明确告知「运行中会先自动退出」，这里不再弹系统对话框。
+			splash.Update(T("正在结束正在运行的桌面端…"), 0.95)
+			if _, err := stopDesktopAppForReset(info); err != nil {
+				finishHarnessUpdate(splash, T("未能结束正在运行的桌面端，请手动退出后重试。")+"\n"+err.Error()+"\n\n日志："+unifiedLogPath(), false, "")
+				return
+			}
+		} else if !askLaunchDesktopInstaller(true) {
+			finishHarnessUpdate(splash, TF(T("安装包已下载：\n%s\n\n桌面端仍在运行，未启动安装程序。"), dest), true, "")
+			return
+		}
 	}
 	emitSplash(T("正在启动安装程序…"), 1)
 	if err := launchInstallerFile(dest); err != nil {

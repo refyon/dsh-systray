@@ -283,3 +283,27 @@ func TestLaunchDriftDesktopRemovedDowngradesPref(t *testing.T) {
 		t.Fatalf("降级后仍应询问是否启动后台服务（实际 %d 次）", calls.Load())
 	}
 }
+
+// TestLaunchDriftSuppressedDuringDesktopOp 安装/重置桌面端期间会主动结束桌面端：
+// 不得因此降级启动方式或弹「官方桌面端已不可用」询问。
+func TestLaunchDriftSuppressedDuringDesktopOp(t *testing.T) {
+	resetLaunchDriftBaseline(t)
+	calls := stubAskStartService(t, false)
+	stubLaunchPref(t, launchTargetDesktop)
+	oldBusy := harnessOpBusy.Load()
+	harnessOpBusy.Store(true)
+	t.Cleanup(func() { harnessOpBusy.Store(oldBusy) })
+
+	stubDesktopInstalled(t, true)
+	rememberLaunchTargetBaseline() // 操作开始前：偏好 desktop、解析 desktop
+	stubDesktopInstalled(t, false) // 流程主动结束桌面端 → 解析回退 web
+
+	checkLaunchTargetDrift()
+	time.Sleep(100 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("desktop op in progress should not ask to start service, got %d calls", got)
+	}
+	if got := normalizeLaunchTarget(launchTargetPref); got != launchTargetDesktop {
+		t.Fatalf("desktop op in progress must not downgrade launch target, got %q", got)
+	}
+}

@@ -417,3 +417,47 @@ func TestContentRangeTotal(t *testing.T) {
 		}
 	}
 }
+
+// TestDownloadSequentialStallAborts 下载源连接建立后无数据：停滞看门狗应中止并返回明确错误，
+// 让候选循环换下一个源，而不是挂到 20 分钟总超时。
+func TestDownloadSequentialStallAborts(t *testing.T) {
+	old := downloadStallTimeout
+	downloadStallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { downloadStallTimeout = old })
+
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 1024))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(2 * time.Second)
+	}))
+	defer stall.Close()
+	dest := filepath.Join(t.TempDir(), "stall.bin")
+	err := downloadSequential(context.Background(), &http.Client{Timeout: 5 * time.Second}, stall.URL, dest, nil)
+	if err == nil || !strings.Contains(err.Error(), "停滞") {
+		t.Fatalf("expected stall error, got %v", err)
+	}
+}
+
+// TestDownloadSequentialNormal 正常响应不受停滞看门狗影响。
+func TestDownloadSequentialNormal(t *testing.T) {
+	old := downloadStallTimeout
+	downloadStallTimeout = 2 * time.Second
+	t.Cleanup(func() { downloadStallTimeout = old })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer srv.Close()
+	dest := filepath.Join(t.TempDir(), "ok.bin")
+	if err := downloadSequential(context.Background(), &http.Client{Timeout: 5 * time.Second}, srv.URL, dest, nil); err != nil {
+		t.Fatalf("normal download failed: %v", err)
+	}
+	b, _ := os.ReadFile(dest)
+	if string(b) != "hello" {
+		t.Fatalf("body = %q", b)
+	}
+}

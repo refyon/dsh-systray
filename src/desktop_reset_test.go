@@ -174,7 +174,7 @@ func TestResolveDesktopResetInstallerAlwaysDownloads(t *testing.T) {
 	}
 
 	splash := &SplashState{Update: func(string, float64) {}, Close: func() {}}
-	pkg, err := resolveDesktopResetInstaller(desktopAppInfo{FeedURL: "https://example.invalid/feed.yml"}, "0.2.0-rc.2", "", splash)
+	pkg, err := resolveDesktopResetInstaller(desktopAppInfo{FeedURL: "https://example.invalid/feed.yml"}, "0.2.0-rc.2", "", false, splash)
 	if err != nil {
 		t.Fatalf("解析安装包失败：%v", err)
 	}
@@ -204,7 +204,7 @@ func TestResolveDesktopResetInstallerUsesPickedLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	splash := &SplashState{Update: func(string, float64) {}, Close: func() {}}
-	pkg, err := resolveDesktopResetInstaller(desktopAppInfo{}, "0.2.0-rc.2", picked, splash)
+	pkg, err := resolveDesktopResetInstaller(desktopAppInfo{}, "0.2.0-rc.2", picked, false, splash)
 	if err != nil {
 		t.Fatalf("解析安装包失败：%v", err)
 	}
@@ -283,7 +283,7 @@ func TestRunDesktopResetFlowRefreshesSyncAndLedger(t *testing.T) {
 	accountBackgroundTickFn = func(context.Context) { ticks <- struct{}{} }
 
 	pluginInstallTimeNoteInstalled("web", "pkg-a", 1790738817) // 重置前本机装着插件
-	res := runDesktopResetFlow(false, true, "", installer, nil)
+	res := runDesktopResetFlow(false, true, "", installer, false, nil)
 	if !res.OK {
 		t.Fatalf("重置应成功：%+v", res)
 	}
@@ -590,7 +590,7 @@ func TestRunDesktopResetFlowInPlace(t *testing.T) {
 	launched := 0
 	launchInstallerFileFn = func(string) error { launched++; return nil }
 
-	res := runDesktopResetFlow(false, false, "", installer, nil)
+	res := runDesktopResetFlow(false, false, "", installer, false, nil)
 	if !res.OK {
 		t.Fatalf("流程应成功：%+v", res)
 	}
@@ -644,7 +644,7 @@ func TestRunDesktopResetFlowWizardWhenNotInstalled(t *testing.T) {
 	launched := 0
 	launchInstallerFileFn = func(string) error { launched++; return nil }
 
-	res := runDesktopResetFlow(false, false, "", installer, nil)
+	res := runDesktopResetFlow(false, false, "", installer, false, nil)
 	if !res.OK || launched != 1 || silent != 0 {
 		t.Fatalf("未安装应走安装向导：ok=%v 向导=%d 静默安装=%d note=%s", res.OK, launched, silent, res.Note)
 	}

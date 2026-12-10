@@ -1006,16 +1006,31 @@ func (a *App) GetResetVersions() ResetVersionInfo {
 			currentForOptions = ""
 		}
 		opts, def := buildDesktopResetOptions(feedVersion, currentForOptions, locals)
+		thirdPartyOpts, tpErr := thirdPartyResetOptions()
+		if tpErr != nil {
+			log.Printf("desktop reset: third-party options unavailable: %v", tpErr)
+		}
+		opts = mergeDesktopResetOptions(opts, thirdPartyOpts)
+		if def == "" && len(opts) > 0 {
+			def = opts[0].Version
+		}
+		// 当前装的是第三方构建且列表含该版本：默认同版本重装。
+		if info.Origin == desktopOriginUnofficial && info.Version != "" && hasResetOption(opts, info.Version) {
+			def = info.Version
+		}
 		out := ResetVersionInfo{Form: "desktop", Current: info.Version, Options: opts, Default: def}
 		switch {
 		case len(opts) == 0:
 			out.Note = "没有可用的重装版本：官方更新源不可达，且本机没有已下载的安装包。\n请检查网络，或用「选择本地安装包」指定本机已有的官方安装包。"
 		case info.Origin == desktopOriginUnofficial:
-			out.Note = TF(T("当前安装的是第三方构建（非官方）。重置将从官方源下载并覆盖为官方版本 %s；如需回到第三方构建，请在「更新桌面端」中确认。"), withV(def))
+			out.Note = TF(T("当前安装的是第三方构建（非官方）。选择目标版本后将重新下载并覆盖安装（默认 %s）。"), withV(def))
 		case note != "":
 			out.Note = note + "\n本机已有安装包的版本仍可离线重装。"
 		case def != "" && def != info.Version:
 			out.Note = "当前版本不在候选列表内，默认选中 " + withV(def) + "；可用「选择本地安装包」指定本机已有的安装包重装当前版本。"
+		}
+		if len(thirdPartyOpts) > 0 {
+			out.Note = strings.TrimSpace(out.Note + "\n" + T("列表中的「第三方构建」为非官方自动构建。"))
 		}
 		return out
 	}

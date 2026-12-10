@@ -6,7 +6,7 @@
 // 故此处返回「无系统代理」，由 outboundProxyFunc 里的环境变量分支接管
 // （config.json 的 proxy 也可显式指定）。
 //
-//go:build !windows
+//go:build !windows && !darwin
 
 package main
 

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"testing"
+
 	"bytes"
 	"context"
 	"embed"
@@ -328,6 +330,10 @@ func loadConfig() appConfig {
 
 // saveConfig 将配置写入用户配置目录的 config.json，便于记住用户选择的目录。
 func saveConfig(cfg appConfig) {
+	// 测试进程不得改写用户真实配置（曾因测试调用保存把 port/mirrorBase 覆盖掉）。
+	if testing.Testing() {
+		return
+	}
 	p := configFilePath()
 	if p == "" {
 		log.Printf("cannot resolve config path")
@@ -625,6 +631,14 @@ func checkLaunchTargetDrift() {
 	// 判定期间用户可能刚在设置页改了偏好（setLaunchTarget 在 UI 线程写 launchTargetPref）：
 	// 偏好已变即本次判定作废，交由 setLaunchTarget 的启停流程收尾。
 	if normalizeLaunchTarget(launchTargetPref) != pref {
+		return
+	}
+	// 托盘自身正在安装/重置/更新桌面端：流程会主动结束桌面端进程，这不是用户卸载。
+	// 此时既不能把启动方式降级为 auto，也不能弹「官方桌面端已不可用」的询问。
+	if harnessOpBusy.Load() {
+		lastResolvedLaunch.Store(cur)
+		lastResolvedPref.Store(pref)
+		launchDriftAsked.Store(false)
 		return
 	}
 	prev, _ := lastResolvedLaunch.Load().(string)

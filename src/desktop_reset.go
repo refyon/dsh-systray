@@ -392,13 +392,22 @@ type desktopResetInstaller struct {
 //     404 说明该版本已从官方源下架，提示改选其它版本或指定本机安装包。
 //
 // 目标版本为空时取本机已装版本（同版本重装，与 web 的默认语义一致）。
-func resolveDesktopResetInstaller(info desktopAppInfo, targetVersion, localInstaller string, splash *SplashState) (desktopResetInstaller, error) {
+func resolveDesktopResetInstaller(info desktopAppInfo, targetVersion, localInstaller string, thirdParty bool, splash *SplashState) (desktopResetInstaller, error) {
 	if p := strings.TrimSpace(localInstaller); p != "" {
-		ins, err := validateDesktopInstaller(p, "picked")
+		var ins ResetLocalInstaller
+		var err error
+		if thirdParty {
+			ins, err = validateThirdPartyInstaller(p, "picked")
+		} else {
+			ins, err = validateDesktopInstaller(p, "picked")
+		}
 		if err != nil {
 			return desktopResetInstaller{}, fmt.Errorf("所选安装包不可用：%v", err)
 		}
 		return desktopResetInstaller{ResetLocalInstaller: ins}, nil
+	}
+	if thirdParty {
+		return resolveThirdPartyResetInstaller(info, targetVersion, splash)
 	}
 	target := strings.TrimSpace(targetVersion)
 	if target == "" {
@@ -459,6 +468,16 @@ func resolveDesktopResetInstaller(info desktopAppInfo, targetVersion, localInsta
 // targetVersion 为「重置目标版本」下拉的值；localInstaller 非空表示用户用「选择本地安装包」
 // 指定了本机安装包（两者同时存在时以本地安装包为准）。
 func (a *App) ResetDesktopApp(clearSessions, clearPlugins bool, targetVersion, localInstaller string) {
+	a.resetDesktopApp(clearSessions, clearPlugins, targetVersion, localInstaller, false)
+}
+
+// ResetDesktopAppThirdParty 重置到第三方构建（仅 macOS Intel）：从对应 release 下载 DMG、
+// 校验 sha512 后走与官方重置相同的覆盖安装流程。
+func (a *App) ResetDesktopAppThirdParty(clearSessions, clearPlugins bool, targetVersion, localInstaller string) {
+	a.resetDesktopApp(clearSessions, clearPlugins, targetVersion, localInstaller, true)
+}
+
+func (a *App) resetDesktopApp(clearSessions, clearPlugins bool, targetVersion, localInstaller string, thirdParty bool) {
 	if !launchTargetIsDesktop() {
 		// 防御性拦截：该入口只属于 desktop 形态（web 形态用重置服务，装的是 npm 版 harness）
 		showMessageBox(T("当前启动方式为 Web UI，请使用「重置服务」。"), appName)
@@ -473,7 +492,7 @@ func (a *App) ResetDesktopApp(clearSessions, clearPlugins bool, targetVersion, l
 	if appCtx != nil {
 		wruntime.WindowShow(appCtx)
 	}
-	go runDesktopResetFlow(clearSessions, clearPlugins, targetVersion, localInstaller, func(msg string) {
+	go runDesktopResetFlow(clearSessions, clearPlugins, targetVersion, localInstaller, thirdParty, func(msg string) {
 		showMessageBox(msg, appName)
 	})
 }
@@ -533,6 +552,9 @@ const desktopKillWaitTimeout = 10 * time.Second
 // desktopKillGraceTimeout 优雅退出（macOS 走 AppleScript quit）的等待上限，超时再强杀。
 const desktopKillGraceTimeout = 5 * time.Second
 
+// desktopKillForceWaitTimeout SIGTERM/强杀后的短等待上限。
+const desktopKillForceWaitTimeout = 3 * time.Second
+
 // 可替换实现（单测用：避免真实结束进程、跑安装器、启动向导、联网下载）。
 var (
 	killDesktopAppProcessesFn     = killDesktopAppProcesses
@@ -580,17 +602,26 @@ func stopDesktopAppForReset(info desktopAppInfo) (bool, error) {
 // 覆盖安装到原路径（已安装）或启动官方安装向导（未安装）。
 //
 // popup 为弹窗通道（常规入口传 showMessageBox；nil = 静默，仅返回结果）。
-func runDesktopResetFlow(clearSessions, clearPlugins bool, targetVersion, localInstaller string, popup func(string)) resetResult {
-	splash, ownSplash := resetFlowSplashTitled(popup == nil, T("正在重置官方桌面端…"))
+func runDesktopResetFlow(clearSessions, clearPlugins bool, targetVersion, localInstaller string, thirdParty bool, popup func(string)) resetResult {
+	splashTitle := T("正在重置官方桌面端…")
+	if thirdParty {
+		splashTitle = T("正在重置第三方桌面端…")
+	}
+	splash, ownSplash := resetFlowSplashTitled(popup == nil, splashTitle)
 	if ownSplash {
 		defer splash.Close()
 	}
 	prevBusy := harnessOpBusy.Swap(true)
-	defer harnessOpBusy.Store(prevBusy)
+	defer func() {
+		harnessOpBusy.Store(prevBusy)
+		// 重置期间桌面端被主动结束，基线可能停在 web；安装完成后按当前状态重置，
+		// 避免下一次轮询把 web→desktop 当成用户切换再弹「是否停止后台服务」。
+		rememberLaunchTargetBaseline()
+	}()
 
 	info := desktopApp()
 	splash.Update(T("正在准备桌面端安装包…"), 0.05)
-	pkg, err := resolveDesktopResetInstaller(info, targetVersion, localInstaller, splash)
+	pkg, err := resolveDesktopResetInstaller(info, targetVersion, localInstaller, thirdParty, splash)
 	if err != nil {
 		return failDesktopResetFlow(splash, T("重置桌面端失败：")+"\n"+err.Error()+"\n\n日志："+unifiedLogPath(), popup)
 	}
@@ -665,7 +696,11 @@ func runDesktopResetFlow(clearSessions, clearPlugins bool, targetVersion, localI
 		if pkg.Source == "picked" {
 			source = T("你选择的本地安装包")
 		}
-		detail := T("官方桌面端已重装完成：\n") +
+		installedTitle := T("官方桌面端已重装完成：\n")
+		if thirdParty {
+			installedTitle = T("第三方桌面端已重装完成：\n")
+		}
+		detail := installedTitle +
 			"· " + fmt.Sprintf(T("目标版本：%s"), withV(pkg.Version)) + "\n" +
 			"· " + fmt.Sprintf(T("已覆盖安装到原路径：%s"), installPath) + "\n" +
 			"· " + fmt.Sprintf(T("安装包（%s）：%s"), source, pkg.FileName) + "\n"
@@ -700,7 +735,11 @@ func runDesktopResetFlow(clearSessions, clearPlugins bool, targetVersion, localI
 	if pkg.Source == "picked" {
 		source = T("你选择的本地安装包")
 	}
-	detail := T("官方桌面端已开始重装：\n") +
+	startedTitle := T("官方桌面端已开始重装：\n")
+	if thirdParty {
+		startedTitle = T("第三方桌面端已开始重装：\n")
+	}
+	detail := startedTitle +
 		"· " + fmt.Sprintf(T("目标版本：%s"), withV(pkg.Version)) + "\n" +
 		"· " + fmt.Sprintf(T("安装包（%s）：%s"), source, pkg.FileName) + "\n"
 	if clearSessions {

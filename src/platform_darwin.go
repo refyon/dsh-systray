@@ -773,6 +773,23 @@ func runAppleScript(script string) (string, error) {
 	return string(out), err
 }
 
+// desktopQuitAppleScriptTimeout 重置时「请应用优雅退出」的等待上限：应用弹确认框/无响应时，
+// 不能让 osascript 无限挂住（现场曾卡在 quit 上，后续强杀根本没机会执行）。
+const desktopQuitAppleScriptTimeout = 4 * time.Second
+
+// quitDesktopAppGracefully 用 AppleScript 请求桌面端退出，超时即放弃（由调用方转强杀）。
+func quitDesktopAppGracefully(name string) error {
+	script := fmt.Sprintf("tell application %q to quit", name)
+	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("dsh-systray-quit-%d.scpt", os.Getpid()))
+	if err := os.WriteFile(tmp, []byte(script), 0o644); err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	ctx, cancel := context.WithTimeout(context.Background(), desktopQuitAppleScriptTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "osascript", tmp).Run()
+}
+
 func showMessageBox(text, caption string) {
 	script := fmt.Sprintf(`display dialog "%s" with title "%s" buttons {"确定"} default button "确定"`, escapeAppleScript(text), escapeAppleScript(caption))
 	_, _ = runAppleScript(script)
@@ -1082,14 +1099,38 @@ func plutilStringValue(plistPath, key string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// desktopAppProcessRunning 官方桌面端是否在运行：按 .app 内可执行文件路径匹配进程
-// （pgrep -f 命中即视为在运行；Electron 会有多个同路径子进程，命中任意一个即可）。
-func desktopAppProcessRunning(info desktopAppInfo) bool {
+// desktopAppBundlePath 从可执行文件路径取 .app 包路径（用于按整个 bundle 匹配进程）。
+func desktopAppBundlePath(info desktopAppInfo) string {
 	exe := strings.TrimSpace(info.Exe)
 	if exe == "" {
+		return ""
+	}
+	if idx := strings.Index(exe, ".app/Contents/"); idx >= 0 {
+		return exe[:idx+len(".app")]
+	}
+	if idx := strings.Index(exe, ".app/"); idx >= 0 {
+		return exe[:idx+len(".app")]
+	}
+	return ""
+}
+
+// desktopAppProcessPattern 进程匹配串：整个 .app/Contents/ 前缀。
+// Electron 的 Helper/Framework 子进程命令行只含 bundle 内路径，按主可执行文件匹配会漏掉它们。
+func desktopAppProcessPattern(info desktopAppInfo) string {
+	if bundle := desktopAppBundlePath(info); bundle != "" {
+		return bundle + "/Contents/"
+	}
+	return strings.TrimSpace(info.Exe)
+}
+
+// desktopAppProcessRunning 官方桌面端是否在运行：按整个 .app bundle 匹配进程，
+// 主进程与 Electron 子进程任一存活都算在运行。
+func desktopAppProcessRunning(info desktopAppInfo) bool {
+	pattern := desktopAppProcessPattern(info)
+	if pattern == "" {
 		return false
 	}
-	return exec.Command("pgrep", "-f", exe).Run() == nil
+	return exec.Command("pgrep", "-f", pattern).Run() == nil
 }
 
 // killDesktopAppProcesses 结束官方桌面端进程（重置前主动退出：清数据不被文件占用、
@@ -1097,21 +1138,35 @@ func desktopAppProcessRunning(info desktopAppInfo) bool {
 // 仍在运行则按可执行文件路径强杀（Electron 子进程同路径，一并退出）。
 func killDesktopAppProcesses(info desktopAppInfo) error {
 	name := strings.TrimSpace(desktopProductName)
-	if _, err := runAppleScript(fmt.Sprintf("tell application %q to quit", name)); err != nil {
+	if err := quitDesktopAppGracefully(name); err != nil {
 		log.Printf("desktop reset: quit %s via AppleScript failed: %v", name, err)
 	}
 	if waitDesktopAppStopped(info, desktopKillGraceTimeout) == nil {
 		return nil
 	}
-	target := strings.TrimSpace(info.Exe)
+	target := desktopAppProcessPattern(info)
 	if target == "" {
 		target = name
 	}
+	// 先 SIGTERM 整个 bundle（主进程 + Electron Helper）。旧实现只匹配主可执行文件，
+	// 主进程退出后 Helper 仍存活，重置会误报「未能结束桌面端」。
 	out, err := exec.Command("pkill", "-f", target).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("pkill 失败：%v（%s）", err, strings.TrimSpace(string(out)))
+	if err != nil && desktopAppProcessRunning(info) {
+		log.Printf("desktop reset: pkill -f %s failed: %v（%s）", target, err, strings.TrimSpace(string(out)))
+	} else {
+		log.Printf("desktop reset: pkill -f %s", target)
 	}
-	log.Printf("desktop reset: pkill -f %s", target)
+	if waitDesktopAppStopped(info, desktopKillForceWaitTimeout) == nil {
+		return nil
+	}
+	log.Printf("desktop reset: %s still running after TERM, force killing", target)
+	out, err = exec.Command("pkill", "-9", "-f", target).CombinedOutput()
+	if err != nil && desktopAppProcessRunning(info) {
+		return fmt.Errorf("强杀桌面端进程失败：%v（%s）", err, strings.TrimSpace(string(out)))
+	}
+	if waitDesktopAppStopped(info, desktopKillForceWaitTimeout) != nil {
+		return fmt.Errorf("桌面端进程仍未退出")
+	}
 	return nil
 }
 

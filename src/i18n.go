@@ -331,6 +331,14 @@ var i18nEnMap = map[string]string{
 	"官方桌面端更新信息不可用，无法回退到官方版本。":  "Official Desktop update information is unavailable; cannot fall back to the official version.",
 	"官方桌面端安装包信息不可用，无法回退到官方版本。": "Official Desktop installer information is unavailable; cannot fall back to the official version.",
 	"当前安装的是第三方构建（非官方）。重置将从官方源下载并覆盖为官方版本 %s；如需回到第三方构建，请在「更新桌面端」中确认。": "The installed Desktop app is a third-party (unofficial) build. Reset will download an official build %s and replace it; confirm via \"Update Desktop app\" to return to the third-party build.",
+	"当前安装的是第三方构建（非官方）。选择目标版本后将重新下载并覆盖安装（默认 %s）。": "The installed Desktop app is a third-party (unofficial) build. The selected version will be downloaded and installed over it (default %s).",
+	"列表中的「第三方构建」为非官方自动构建。": "Entries marked as third-party builds are unofficial automated builds.",
+	"正在重置第三方桌面端…": "Resetting the third-party Desktop app…",
+	"第三方桌面端已重装完成：\n": "The third-party Desktop app has been reinstalled:\n",
+	"第三方桌面端已开始重装：\n": "The third-party Desktop app is being reinstalled:\n",
+	"第三方构建缺少校验清单，已中止": "The third-party build has no checksum manifest; aborted.",
+	"第三方构建缺少校验和，已中止": "The third-party build has no checksum; aborted.",
+	"第三方构建 %s 没有可用的 macOS 安装包": "The third-party build %s has no available macOS installer.",
 
 	"官方已停止 Intel Mac 版本更新（官方 Intel 最新为 %s），第三方自动构建提供了更新的版本 %s。是否下载第三方构建？": "Official Intel Mac builds have stopped updating (latest official Intel version: %s); the third-party automated build provides a newer version %s. Download the third-party build?",
 }

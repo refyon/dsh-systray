@@ -545,6 +545,8 @@ type ResetVersionOption struct {
 	// （npm 形态恒为空，见 desktop_reset.go）。
 	LocalPath string `json:"localPath,omitempty"`
 	Size      int64  `json:"size,omitempty"`
+	// ThirdParty 第三方构建（macOS Intel 社区自动构建）：列表项需标注，重置时从对应 release 下载。
+	ThirdParty bool `json:"thirdParty,omitempty"`
 }
 
 // ResetVersionInfo GetResetVersions 返回的重置目标信息：当前版本、可选目标、默认选中与说明。

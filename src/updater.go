@@ -2315,18 +2315,55 @@ func measureSingleStream(ctx context.Context, url string) (float64, bool) {
 }
 
 // downloadSequential 不带 Range 的整取（中小文件：不值得分段）。
+// downloadStallTimeout 当前下载源连续无数据超过该时长即中止并尝试下一个候选，
+// 避免死连接把下载挂到 20 分钟总超时（现场：卡在拿不到数据的源上）。
+var downloadStallTimeout = 30 * time.Second
+
+// stallGuardReader 在每次读到数据时重置停滞计时器；超时由外部 cancel 当前请求。
+type stallGuardReader struct {
+	r     io.ReadCloser
+	timer *time.Timer
+	d     time.Duration
+}
+
+func (s *stallGuardReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 && s.timer != nil {
+		s.timer.Reset(s.d)
+	}
+	return n, err
+}
+
+func (s *stallGuardReader) Close() error { return s.r.Close() }
+
 func downloadSequential(ctx context.Context, client *http.Client, url, dest string, onProgress func(pct float64)) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, "GET", url, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "dsh-systray/"+appVersion)
 	req.Header.Set("Accept-Encoding", "identity")
+	var stalled atomic.Bool
+	timer := time.AfterFunc(downloadStallTimeout, func() {
+		stalled.Store(true)
+		cancel()
+	})
+	defer timer.Stop()
 	resp, err := client.Do(req)
 	if err != nil {
+		if stalled.Load() {
+			return fmt.Errorf("下载停滞超过 %s（等待响应超时）", downloadStallTimeout)
+		}
 		return err
 	}
-	return writeBodyTo(resp, dest, onProgress)
+	resp.Body = &stallGuardReader{r: resp.Body, timer: timer, d: downloadStallTimeout}
+	err = writeBodyTo(resp, dest, onProgress)
+	if err != nil && stalled.Load() {
+		return fmt.Errorf("下载停滞超过 %s（连接无数据）", downloadStallTimeout)
+	}
+	return err
 }
 
 // downloadSegmented 把 [0, total) 均分为若干段并发下载（每段一个连接，整体并发）。
