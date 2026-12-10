@@ -201,7 +201,6 @@ const I18N_DYN = {
   "正在检查更新…": "Checking for updates…",
   "检查失败：{0}": "Check failed: {0}",
   "有新版本 {0}": "New version {0} available",
-  "有新版本 {0}（{1}）": "New version {0} ({1})",
   "安装桌面端": "Install Desktop app",
   "正在查询最新版本": "Checking the latest version",
   "官方已停止 Intel Mac 版本更新（官方 Intel 最新为 {0}），第三方自动构建已更新到 {1}。": "Official Intel Mac builds have stopped updating (latest official Intel version: {0}); the third-party automated build has reached {1}.",
@@ -1468,7 +1467,7 @@ async function runModuleCheck(which) {
     }
     // 检查结果只给结论（不再附详细说明），细节看下方版本号与日志
     if (m.hasUpdate) {
-      setModuleCheck(which, m.note ? msg("有新版本 {0}（{1}）", vtag(m.latest), m.note) : msg("有新版本 {0}", vtag(m.latest)), "ok");
+      setModuleCheck(which, msg("有新版本 {0}", vtag(m.latest)), "ok");
       upBtn.classList.remove("hidden");
     } else {
       setModuleCheck(which, msg("已是最新（当前 {0}）", vtag(m.current || m.latest) || "—"), "");
