@@ -158,6 +158,27 @@ func syncV2PruneUnavailablePendingLocked() {
 	}
 }
 
+// syncV2PluginTargetSatisfied 远端插件目标是否已由本机满足（只剩依赖声明的写法差异，
+// 如 ^1.9.107 与 1.9.107）。remove 记录不在此判定：删除墓碑要按安装时间决定归属。
+func syncV2PluginTargetSatisfied(key string, value json.RawMessage) bool {
+	if _, _, ok := splitPluginKey(key); !ok {
+		return false
+	}
+	var v pluginOpValue
+	if json.Unmarshal(value, &v) != nil || v.Action == "remove" {
+		return false
+	}
+	return accountKeyTargetSatisfied(key, value)
+}
+
+// syncV2BaselineAfterSkip 跳过应用后写入的基线：优先本机实际值，读不到才退回目标值。
+func syncV2BaselineAfterSkip(key string, target json.RawMessage, local map[string]json.RawMessage) json.RawMessage {
+	if lv, ok := local[key]; ok {
+		return lv
+	}
+	return target
+}
+
 func (a *App) SyncV2SettingsStatus() SyncV2SettingsStatus {
 	syncV2SettingsMu.Lock()
 	defer syncV2SettingsMu.Unlock()
@@ -201,6 +222,13 @@ func (a *App) syncV2SettingsSyncLocked(settings *cloudsync.SettingsStore) (SyncV
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	local := collectSyncV2LocalValues()
+	// 本机已满足的待生效项自动清除：升级前遗留的写法差异项不必再等用户点一次「重启生效」。
+	for key, value := range syncV2SettingsCur.Pending {
+		if syncV2PluginTargetSatisfied(key, value) {
+			delete(syncV2SettingsCur.Pending, key)
+			logInfo("syncv2", "待生效目标已由本机满足，自动清除：%s", key)
+		}
+	}
 	records, err := settings.ReadMerged(ctx)
 	if err != nil {
 		syncV2SettingsErr = err.Error()
@@ -220,6 +248,13 @@ func (a *App) syncV2SettingsSyncLocked(settings *cloudsync.SettingsStore) (SyncV
 	}
 	for _, p := range plan.Pending {
 		if !syncV2SettingsKeyApplicable(p.Key) {
+			continue
+		}
+		// 远端只是写法差异（如 ^1.9.107 与 1.9.107）且本机已满足：静默吸收，不入队也不回写。
+		// 否则两台机器会把对方的写法当成新改动，点「重启生效」也永远清不完（2026-12-12 现场）。
+		if syncV2PluginTargetSatisfied(p.Key, p.Value) {
+			delete(syncV2SettingsCur.Pending, p.Key)
+			logInfo("syncv2", "本机已满足远端目标，忽略写法差异：%s", p.Key)
 			continue
 		}
 		syncV2SettingsCur.Pending[p.Key] = p.Value
@@ -274,6 +309,7 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 		}
 		return keys[i] < keys[j]
 	})
+	localValues := collectSyncV2LocalValues()
 	// 插件变更按 profile 聚合：一次 pnpm add + 一次停服/重启校验（逐键应用会把重启次数放大到条目数）；
 	// 卸载与坏值仍走单键路径（卸载要连同激活清单一起处理）。
 	var others []string
@@ -290,7 +326,9 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 		if accountKeyTargetSatisfied(key, value) {
 			logInfo("syncv2", "本机已满足同步目标，跳过应用：%s", key)
 			delete(syncV2SettingsCur.Pending, key)
-			syncV2SettingsCur.Baseline[key] = value
+			// 基线记本机实际值而不是远端写法：否则下一轮同步会把本机写法当成新改动回传，
+			// 对另一台设备就是一次远端更新，两边反复互相提示（2026-12-12 现场）。
+			syncV2SettingsCur.Baseline[key] = syncV2BaselineAfterSkip(key, value, localValues)
 			continue
 		}
 		profile, name, isPlugin := splitPluginKey(key)
