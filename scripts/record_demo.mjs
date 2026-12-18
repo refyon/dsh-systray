@@ -220,6 +220,8 @@ const TOUR = [
   { type: "wait", ms: 500 },
   { type: "nav", page: "about", ms: 650 },
   { type: "wait", ms: 700 },
+  { type: "scroll", to: 240, ms: 650 },               // 关于页：下滚看插件清单
+  { type: "wait", ms: 450 },
   { type: "nav", page: "export", ms: 650 },
   { type: "wait", ms: 400 },
   { type: "nav", page: "import", ms: 650 },
