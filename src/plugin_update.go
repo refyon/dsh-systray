@@ -1320,8 +1320,8 @@ func githubRepoRefFromSpec(spec string) (owner, repo, ref string, ok bool) {
 	if m := specGitHubRepoRefRe.FindStringSubmatch(strings.TrimSpace(spec)); m != nil {
 		return m[1], m[2], m[3], true
 	}
-	if o, r, _, ok := parseMirrorTarballURL(spec); ok {
-		return o, r, "", true
+	if o, r, sha, ok := parseMirrorTarballURL(spec); ok {
+		return o, r, sha, true
 	}
 	return "", "", "", false
 }

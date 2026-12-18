@@ -722,6 +722,39 @@ func TestPluginUpdateArgsGitHubBranchUnchanged(t *testing.T) {
 	}
 }
 
+// 已安装依赖被写成中转 tarball 固定旧提交时，中转不可用也必须用 GitHub 新提交重写依赖，
+// 不能回退到对旧 tarball 无作用的 pnpm update。
+func TestPluginUpdateArgsMirrorPinnedSpecFallsBackToLatestGitHubCommit(t *testing.T) {
+	prevMirror, prevResolve, prevUsable := mirrorBase, resolveGitHubCommitFn, mirrorTarballUsableFn
+	t.Cleanup(func() {
+		mirrorBase, resolveGitHubCommitFn, mirrorTarballUsableFn = prevMirror, prevResolve, prevUsable
+	})
+
+	const oldSHA = "311e0b1088d13b452f3ec63a722706e2119011ff"
+	const newSHA = "bc4e9235a6a4756b2fb1b4670296e2adb35fc2c0"
+	mirrorBase = "https://m.example.com"
+	resolveGitHubCommitFn = func(owner, repo, ref string) (string, error) {
+		if owner != "refyon" || repo != "restrict-discipline" || ref != "" {
+			t.Fatalf("应解析默认分支最新提交，got owner=%q repo=%q ref=%q", owner, repo, ref)
+		}
+		return newSHA, nil
+	}
+	mirrorTarballUsableFn = func(string) bool { return false }
+
+	row := PluginRow{
+		Name:   "restrict-discipline",
+		Source: "github",
+		Spec:   mirrorBase + "/p/refyon/restrict-discipline/tar.gz/" + oldSHA,
+	}
+	args, err := pluginUpdateArgs(row, "2.3.0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "add github:refyon/restrict-discipline#" + newSHA; strings.Join(args, " ") != want {
+		t.Fatalf("旧 tarball 更新参数 = %v, want %q", args, want)
+	}
+}
+
 // TestMirrorTarballUsable 中转 tarball 探活：200/206 视为可用，401（MIRROR_TOKEN 加固）视为不可用。
 func TestMirrorTarballUsable(t *testing.T) {
 	cases := []struct {
