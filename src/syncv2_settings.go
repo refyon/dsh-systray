@@ -37,12 +37,13 @@ type syncV2SettingsData struct {
 }
 
 var (
-	syncV2SettingsMu       sync.Mutex
-	syncV2SettingsCur      syncV2SettingsData
-	syncV2SettingsLoaded   bool
-	syncV2SettingsSyncing  bool
-	syncV2SettingsApplying bool
-	syncV2SettingsErr      string
+	syncV2SettingsMu            sync.Mutex
+	syncV2SettingsCur           syncV2SettingsData
+	syncV2SettingsLoaded        bool
+	syncV2SettingsSyncing       bool
+	syncV2SettingsApplying      bool
+	syncV2SettingsErr           string
+	applyPluginGroupWithRetryFn = applyPluginGroupWithRetry
 )
 
 func syncV2SettingsPath() string {
@@ -350,22 +351,30 @@ func (a *App) SyncV2SettingsApply() (SyncV2SettingsStatus, error) {
 	total := len(others) + len(groupOrder)
 	step := 0
 	var failed []string
+	abortForHarness := false
 	for _, key := range others {
 		step++
 		value := syncV2SettingsCur.Pending[key]
 		splash.Update(TF("正在应用同步改动（%d/%d）：%s", step, total, accountApplyLabel(key)), float64(step)/float64(total+1))
 		if err := applyKeyTargetWithRetry(ctx, key, value, func(string, float64) {}, 0); err != nil {
 			failed = append(failed, accountApplyLabel(key)+"："+err.Error())
+			if key == opKeyHarnessVersion {
+				abortForHarness = true
+				break
+			}
 			continue
 		}
 		delete(syncV2SettingsCur.Pending, key)
 		syncV2SettingsCur.Baseline[key] = value
 	}
 	for _, profile := range groupOrder {
+		if abortForHarness {
+			break
+		}
 		items := groups[profile]
 		step++
 		splash.Update(TF("正在应用同步改动（%d/%d）：%s", step, total, pluginGroupLabel(profile, items)), float64(step)/float64(total+1))
-		if err := applyPluginGroupWithRetry(ctx, profile, items, func(string, float64) {}, 0); err != nil {
+		if err := applyPluginGroupWithRetryFn(ctx, profile, items, func(string, float64) {}, 0); err != nil {
 			for _, it := range items {
 				failed = append(failed, pluginGroupLabel(profile, []pluginPendingTarget{it})+"："+err.Error())
 			}

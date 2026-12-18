@@ -478,39 +478,40 @@ var (
 		saveCurrentConfig()
 		return nil
 	}
-	// applyHarnessVersionFn 安装指定 Harness 版本（复用重置链路：停服 → 全新安装 → 校验 → 重启）。
-	//
-	// 与常规页「重置服务」共用同一实现，但走**静默通道**（popup=nil）：不弹原生对话框
-	// （应用流程自带进度视图），失败以错误返回给应用循环——单项失败不阻断同批其它改动。
+	// applyHarnessVersionFn 同步页安装指定 Harness 版本：复用检查更新的原地更新流程。
 	applyHarnessVersionFn = func(ver string) error {
-		ver = normalizeVersionText(ver)
-		if ver == "" {
-			return errors.New(T("目标版本为空"))
-		}
-		if isSourceHarnessDir() {
-			// 源码 checkout 形态不支持自动清空重装（重置链路同口径）：明确报错并保留待生效。
-			return errors.New(T("本机 Harness 为源码 checkout 形态，暂不支持自动同步版本（可在常规页手动处理）"))
-		}
-		out := runHarnessResetFlow(false, false, ver, nil)
-		if !out.OK {
-			return errors.New(out.Err)
-		}
-		if cur := normalizeVersionText(installedHarnessVersion()); cur != ver {
-			return fmt.Errorf(T("安装 %s 未生效（当前仍为 %s）"), ver, orDash(cur))
-		}
-		// harness 换版后各 profile 的插件树仍按旧 harness 解析（pnpm 的 .modules.yaml /
-		// junction / 虚拟商店都是旧一代），与「更新 Harness」流程的第 3.5 步同口径对齐——
-		// 不对齐会出现「插件装上了但 harness 加载不了」（2026-09-21 现场 DSHPREFLIGHT 实证）。
-		if dir, ok := webProfileDir(); ok {
-			if rerr := reconcileProfileDeps(dir); rerr != nil {
-				logWarn("account", "harness 换版后 profile 依赖对齐失败（已由启动校验兜底）: %v", rerr)
-			}
-		}
-		return nil
+		return applyHarnessVersionForSync(ver, runHarnessUpdateForSync, installedHarnessVersion, isSourceHarnessDir)
 	}
 	// applyPluginOpFn 应用一条插件变更（安装/更新/卸载）：按 key 里的 profile 落到对应环境。
 	applyPluginOpFn = applyPluginOp
 )
+
+// applyHarnessVersionForSync 同步页的 Harness 版本项：已满足直接跳过，否则走检查更新的原地更新。
+func applyHarnessVersionForSync(ver string, run func(string) (bool, string), current func() string, isSource func() bool) error {
+	ver = normalizeVersionText(ver)
+	if ver == "" {
+		return errors.New(T("目标版本为空"))
+	}
+	if normalizeVersionText(current()) == ver {
+		return nil
+	}
+	if isSource() {
+		return errors.New(T("本机 Harness 为源码 checkout 形态，暂不支持自动同步版本（可在常规页手动处理）"))
+	}
+	prevBusy := harnessOpBusy.Swap(true)
+	defer harnessOpBusy.Store(prevBusy)
+	ok, msg := run(ver)
+	if !ok {
+		if msg == "" {
+			msg = T("更新未完成。")
+		}
+		return errors.New(msg)
+	}
+	if cur := normalizeVersionText(current()); cur != ver {
+		return fmt.Errorf(T("安装 %s 未生效（当前仍为 %s）"), ver, orDash(cur))
+	}
+	return nil
+}
 
 // applyKeyTarget 把某个 key 的目标值应用到本机。
 func applyKeyTarget(key string, value json.RawMessage) error {
@@ -929,6 +930,9 @@ func accountApplyPending(ctx context.Context, client *accountClient, notify func
 			}
 			res.Failed[op.Key] = err.Error()
 			logWarn("account", "同步改动应用失败 key=%s: %v", op.Key, err)
+			if op.Key == opKeyHarnessVersion {
+				break
+			}
 			continue
 		}
 		res.Applied += 1
@@ -984,6 +988,9 @@ func accountApplyLabel(key string) string {
 // applyKeyTargetWithRetry 应用单个 key：网络瞬断类失败按 applyRetryDelays 退避重试。
 // 每次尝试都是自洽事务（插件路径自带快照/回退），失败后重试不会留下半成品。
 func applyKeyTargetWithRetry(ctx context.Context, key string, value json.RawMessage, notify func(string, float64), pct float64) error {
+	if key == opKeyHarnessVersion {
+		return applyKeyTarget(key, value)
+	}
 	var lastErr error
 	for i, wait := range applyRetryDelays {
 		if wait > 0 {

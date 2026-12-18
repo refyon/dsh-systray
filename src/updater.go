@@ -1571,10 +1571,28 @@ func finishHarnessUpdate(splash *SplashState, msg string, ok bool, note string) 
 	}
 }
 
+// runHarnessUpdateForSync 同步页「重启生效」复用检查更新的原地更新与失败回滚；进度与收尾由同步流程接管。
+func runHarnessUpdateForSync(latest string) (bool, string) {
+	var got, ok bool
+	var msg string
+	splash := &SplashState{Update: func(text string, fraction float64) { emitSplash(text, fraction) }}
+	runHarnessUpdateWithSplash(latest, splash, func(_ *SplashState, m string, success bool, _ string) {
+		got, ok, msg = true, success, m
+	})
+	if !got {
+		return false, T("更新未完成。")
+	}
+	return ok, msg
+}
+
 // runHarnessUpdate 更新 DeepSeek Harness（npm 模式更新 @deepseek-ai/dsh；源码模式 git pull+install+build），
 // 完成后重启服务并校验；失败自动回退到上一可运行版本。异步执行，带进度窗口。
 func runHarnessUpdate(latest string) {
-	splash := startSplash(T("正在更新 DeepSeek Harness…"))
+	runHarnessUpdateWithSplash(latest, startSplash(T("正在更新 DeepSeek Harness…")), finishHarnessUpdate)
+}
+
+// runHarnessUpdateWithSplash 检查更新与同步「重启生效」共用的原地更新实现；收尾由调用方决定。
+func runHarnessUpdateWithSplash(latest string, splash *SplashState, finish func(*SplashState, string, bool, string)) {
 	harnessOpBusy.Store(true) // 与插件操作批处理互斥（两者都会停服 + 跑 pnpm）
 	defer harnessOpBusy.Store(false)
 	prev := installedHarnessVersion()
@@ -1598,7 +1616,7 @@ func runHarnessUpdate(latest string) {
 		reg, available := harnessRegistryForVersion(ver)
 		harnessRegistryOverride = reg
 		if ver != "latest" && !available {
-			finishHarnessUpdate(splash,
+			finish(splash,
 				"无法更新 DeepSeek Harness：\n\nnpm registry 上未找到 @deepseek-ai/dsh@"+ver+
 					"（该版本 GitHub 已发布但可能尚未同步到 npm，或 registry/网络异常）。\n未对当前版本做任何改动。\n\n"+
 					"日志："+unifiedLogPath(),
@@ -1608,14 +1626,14 @@ func runHarnessUpdate(latest string) {
 		log.Printf("harness update: install %s via %s", ver, reg)
 	case sourceMode:
 		if !isGitHarnessDir() {
-			finishHarnessUpdate(splash,
+			finish(splash,
 				"无法更新 DeepSeek Harness：\n\n该 Harness 目录不是 git 仓库（可能是 zip 解压或整目录复制而来），无法走源码更新。\n"+
 					"请使用 git clone 的 Harness 源码目录，或恢复 npm 预构建形态（当前目录缺少 @deepseek-ai/dsh 入口）。\n\n目录："+harnessDir,
 				false, "Harness 目录不是 git 仓库")
 			return
 		}
 	default:
-		finishHarnessUpdate(splash,
+		finish(splash,
 			"无法识别 DeepSeek Harness 安装形态（npm 预构建或 git 源码 checkout）。\n\n目录："+harnessDir,
 			false, "无法识别 Harness 安装形态")
 		return
@@ -1736,7 +1754,7 @@ func runHarnessUpdate(latest string) {
 		}
 	}
 	if err != nil {
-		finishHarnessUpdate(splash, rollbackUpdate(splash, prev, hadNMBackup, reason), false, reason)
+		finish(splash, rollbackUpdate(splash, prev, hadNMBackup, reason), false, reason)
 		return
 	}
 
@@ -1793,13 +1811,13 @@ func runHarnessUpdate(latest string) {
 					"已禁用全部已激活的用户插件以保证新版启动（保留记录，可在「关于页 → 已安装插件」中逐个重新启用）：\n· %s",
 					withV(latest), strings.Join(names, "、"))
 			}
-			finishHarnessUpdate(splash, msg+installNote+alignNote, true, "")
+			finish(splash, msg+installNote+alignNote, true, "")
 			return
 		}
 		// 两级禁用均未能换取启动（核心故障）→ 整体回退，原因需写明已尝试禁用插件，
 		// 避免用户误以为「直接回退、未尝试保留新版本」。
 		rbReason := "新版本启动失败（已尝试排查并禁用不兼容插件，仍无法启动——疑为核心故障）"
-		finishHarnessUpdate(splash, rollbackUpdate(splash, prev, hadNMBackup, rbReason), false, rbReason+"，已回退")
+		finish(splash, rollbackUpdate(splash, prev, hadNMBackup, rbReason), false, rbReason+"，已回退")
 		return
 	}
 
@@ -1809,7 +1827,7 @@ func runHarnessUpdate(latest string) {
 	if !isStableVersion(strings.TrimPrefix(latest, "v")) {
 		msg += "\n\n提示：预发布版本可能与已装插件不兼容；如遇异常，可用「重置服务」回退到上一个正常运行的版本。"
 	}
-	finishHarnessUpdate(splash, msg+installNote+alignNote, true, "")
+	finish(splash, msg+installNote+alignNote, true, "")
 }
 
 // fetchLatestRelease 查询 GitHub Releases 最新版本；直连失败时依次回退镜像前缀（国内 DNS/网络不稳时更可靠）。
