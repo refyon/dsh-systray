@@ -210,7 +210,7 @@ func pluginPendingDropRestored(names []string) []string {
 func emitPluginPendingChanged() {
 	if appCtx != nil {
 		wruntime.EventsEmit(appCtx, "plugin:pending:changed", map[string]interface{}{
-			"count": pluginPendingCount(),
+			"count": pendingChangeCount(),
 		})
 	}
 }
@@ -307,6 +307,9 @@ func pluginOpStage(id, op string) (bool, string) {
 
 // pluginOpDiscard 撤销一条待应用变更（行内「撤销」）。
 func pluginOpDiscard(id string) bool {
+	if pendingApplyActive.Load() || pluginBatchRunning() {
+		return false
+	}
 	pluginQMu.Lock()
 	found := false
 	var kept []*pluginOpTask
@@ -346,49 +349,84 @@ func pluginPendingHasPackageOps() bool {
 
 // pluginOpDiscardAll 撤销全部待应用变更（关于页提示区「全部撤销」）。返回被撤销的条数。
 func pluginOpDiscardAll() int {
+	if pendingApplyActive.Load() || pluginBatchRunning() {
+		return 0
+	}
 	pluginQMu.Lock()
 	n := len(pluginPending)
 	pluginPending = nil
 	pluginQMu.Unlock()
-	if n == 0 {
+	total := n
+	if pendingHarnessClear() {
+		total++
+	}
+	if total == 0 {
 		return 0
 	}
 	saveCurrentConfig()
-	logUI("撤销全部待应用变更", fmt.Sprintf("%d 项", n))
+	logUI("撤销全部待应用变更", fmt.Sprintf("%d 项", total))
 	emitPluginPendingChanged()
 	if appCtx != nil {
 		wruntime.EventsEmit(appCtx, "plugins:changed", nil)
 	}
-	return n
+	return total
 }
 
-// pluginOpApplyPending 应用全部待应用变更：移入执行队列并启动批处理（整批一次重启校验）。
-// 返回 (是否受理, 拒绝原因)。
-func pluginOpApplyPending() (bool, string) {
+// pluginBatchRunPending 同步执行一批待应用插件任务（由统一应用编排在 Harness 阶段成功后调用）。
+// 任务在完成前一直留在待应用列表里：取消时未开始的任务自动保留。
+func pluginBatchRunPending(pending []*pluginOpTask) {
+	if len(pending) == 0 {
+		return
+	}
 	pluginQMu.Lock()
-	if len(pluginPending) == 0 {
-		pluginQMu.Unlock()
-		return false, ""
-	}
-	if pluginQWorkerOn {
-		pluginQMu.Unlock()
-		return false, "正在应用插件变更，请等待本次批量操作完成。"
-	}
-	batch := pluginPending
-	pluginPending = nil
-	for _, t := range batch {
-		t.ok, t.reason, t.note = false, "", ""
-		t.hadNM = nil
-	}
-	pluginQueue = append(pluginQueue, batch...)
+	pluginQueue = append([]*pluginOpTask(nil), pending...)
+	pluginActive = nil
 	pluginQWorkerOn = true
 	pluginQMu.Unlock()
-
-	saveCurrentConfig() // 已转入执行：清空持久化的待应用列表
-	logUI("应用待应用插件变更", fmt.Sprintf("%d 项", len(batch)))
+	logUI("应用待应用插件变更", fmt.Sprintf("%d 项", len(pending)))
 	emitPluginPendingChanged()
-	go pluginBatchWorker()
-	return true, ""
+	pluginBatchWorker()
+}
+
+// pluginPendingHasAnyOf 判断给定任务里是否还有留在待应用列表的（用于判断取消是否实际跳过了任务）。
+func pluginPendingHasAnyOf(tasks []*pluginOpTask) bool {
+	ids := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		ids[t.id] = true
+	}
+	pluginQMu.Lock()
+	defer pluginQMu.Unlock()
+	for _, p := range pluginPending {
+		if ids[p.id] {
+			return true
+		}
+	}
+	return false
+}
+
+// pluginPendingDropProcessed 移除本批已处理的待应用插件项（成功或失败回退都算处理完）；
+// 取消后未开始的任务保留在列表里。
+func pluginPendingDropProcessed(tasks []*pluginOpTask) int {
+	if len(tasks) == 0 {
+		return 0
+	}
+	ids := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		ids[t.id] = true
+	}
+	pluginQMu.Lock()
+	defer pluginQMu.Unlock()
+	kept := make([]*pluginOpTask, 0, len(pluginPending))
+	removed := 0
+	for _, p := range pluginPending {
+		if ids[p.id] {
+			removed++
+			continue
+		}
+		kept = append(kept, p)
+	}
+	pluginPending = kept
+	return removed
 }
 
 // pluginOpPrepare 校验一次插件操作并构造任务（纯逻辑，便于单测）：返回任务与拒绝原因。
@@ -456,6 +494,11 @@ func pluginBatchWorker() {
 func pluginBatchDrain() (tasks []*pluginOpTask, splash *SplashState, paused bool) {
 	for {
 		pluginQMu.Lock()
+		if pendingApplyCancel.Load() && len(pluginQueue) > 0 {
+			pluginQueue = nil // 未开始的任务留在待应用列表
+			pluginQMu.Unlock()
+			break
+		}
 		if len(pluginQueue) == 0 {
 			pluginQMu.Unlock()
 			break
@@ -845,6 +888,11 @@ func finishPluginBatch(tasks []*pluginOpTask, splash *SplashState, paused bool) 
 		}
 	}
 
+	// 已处理的项（成功或失败回退）移出待应用；取消后未开始的任务留在列表里
+	if pluginPendingDropProcessed(tasks) > 0 {
+		saveCurrentConfig()
+		emitPluginPendingChanged()
+	}
 	// 收尾：清理快照；更新项提升 LKG（新基线），删除项清理 LKG 与残留禁用记录
 	for _, t := range tasks {
 		if t.recordOnly {
@@ -1004,5 +1052,9 @@ func emitPluginBatchResults(tasks []*pluginOpTask, scopeNote string) {
 		footer = "\n\n已跳过后台服务的启动校验（桌面端重新启动后生效）。"
 	}
 	msg := title + "：\n" + strings.Join(lines, "\n") + footer + scopeNote
+	if pendingApplyActive.Load() {
+		pendingApplyPluginSummary.Store(msg)
+		return
+	}
 	showMessageBox(msg, appName)
 }

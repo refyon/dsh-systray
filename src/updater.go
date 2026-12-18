@@ -1559,6 +1559,10 @@ func rollbackUpdate(splash *SplashState, prev string, hadNMBackup bool, reason s
 // 更新窗口不退出"（2026-09-15 现场问题）。事件先行 + 弹窗异步后，任何时刻打开窗口
 // 都能拿到设置页；弹窗若因前台竞争不可见也不再阻塞流程收尾。
 func finishHarnessUpdate(splash *SplashState, msg string, ok bool, note string) {
+	if pendingApplyHarness.Load() {
+		pendingHarnessRecordFinish(splash, msg, ok, note)
+		return
+	}
 	splash.Close()
 	harnessOpBusy.Store(false) // 提前清（defer 兜底仍在，重复写无害）：托盘打开据此判断是否抑制设置页
 	emitUpdateDone(ok, false, note)

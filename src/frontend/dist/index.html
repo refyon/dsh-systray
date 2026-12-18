@@ -189,6 +189,14 @@
         </div>
 
         <div class="card">
+          <!-- 待应用提示条：整卡（Harness + 插件）共用；不列条目，逐条撤销在各自行内 -->
+          <div id="plug-pending" class="plug-pending hidden">
+            <span id="plug-pending-text" class="plug-pending-text"></span>
+            <div class="plug-pending-actions">
+              <button id="btn-discard-all-pending" class="btn btn-outline btn-xs" data-i18n="btnDiscardAllPending">全部撤销</button>
+              <button id="btn-apply-pending" class="btn btn-primary btn-xs" data-i18n="btnApplyPending">立即应用</button>
+            </div>
+          </div>
           <div class="card-row">
             <div class="row-text">
               <div class="row-title" data-i18n="abHarnessVerTitle">DeepSeek Harness 版本号</div>
@@ -206,12 +214,11 @@
           </div>
           <div class="update-line">
             <div id="hint-harness" class="update-note"></div>
+            <button id="btn-undo-harness" class="btn btn-outline btn-sm hidden" data-i18n="btnUndo">撤销</button>
             <button id="btn-check-harness" class="btn btn-outline btn-sm" data-i18n="btnCheckUpdate">检查更新</button>
             <button id="btn-harness-update" class="btn btn-primary btn-sm hidden" data-i18n="btnUpdateHarness">更新 Harness</button>
           </div>
-        </div>
-
-        <div class="card">
+          <div class="about-divider"></div>
           <div class="card-row">
             <div class="row-text">
               <div class="row-title" data-i18n="abPluginsTitle">已安装插件</div>
@@ -220,16 +227,6 @@
               <div id="ab-plugins-sub" class="row-sub"></div>
             </div>
             <span id="plug-count" class="plug-count"></span>
-          </div>
-          <!-- 待应用插件变更提示条：只提示待生效数量（不列条目，避免挤占卡片高度），
-               提供「全部撤销」「立即应用」；用户一直不应用则常驻（跨托盘重启保留）。
-               逐条撤销在各插件行内进行。 -->
-          <div id="plug-pending" class="plug-pending hidden">
-            <span id="plug-pending-text" class="plug-pending-text"></span>
-            <div class="plug-pending-actions">
-              <button id="btn-discard-all-pending" class="btn btn-outline btn-xs" data-i18n="btnDiscardAllPending">全部撤销</button>
-              <button id="btn-apply-pending" class="btn btn-primary btn-xs" data-i18n="btnApplyPending">立即应用</button>
-            </div>
           </div>
           <div class="plug-filter-row">
             <input id="plug-filter" class="plug-filter" type="search" placeholder="过滤插件（名称 / 来源 / 版本）…" aria-label="过滤插件" autocomplete="off" data-i18n-ph="plugFilterPh" />

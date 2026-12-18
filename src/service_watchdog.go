@@ -45,7 +45,7 @@ const (
 // harness 首次启动 51s 才加载完第一个插件、总量刚过 60s；看门狗按「30s×2 连败≈58s」判死把它
 // kill 掉，冷启动失败自愈随即禁用全部用户插件再逐个复验重新启用——一次慢启动被放大成七次进程
 // 启动。看门狗的本职是兜「静默死亡」，而这段窗口里服务的生死由冷启动判定自己负责
-//（与 watchdogLetAnotherOperationFinish 的让位规则同理：谁接管服务，谁负责把它拉回来）。
+// （与 watchdogLetAnotherOperationFinish 的让位规则同理：谁接管服务，谁负责把它拉回来）。
 var bootReadyWaitBusy atomic.Bool
 
 // serverProcAlive 当前服务进程是否由本进程拉起且仍未退出（startServer 置 true；cmd.Wait 收尾按
@@ -120,11 +120,11 @@ var watchdogRestarting atomic.Bool // 拉起进行中：跳过本轮，避免与
 //
 // 更新 harness / 重置 / 插件批处理 / 导入恢复 / 同步应用都会「主动停服 → 改文件 → 自己拉起并做
 // 启动校验」；看门狗此时探测到的「无响应」是这些操作自己造成的，插手只会互相 kill
-//（2026-10-08 现场：插件同步应用 17:04:33 拉起服务，看门狗 17:05:06 判定无响应把它杀掉重启，
+// （2026-10-08 现场：插件同步应用 17:04:33 拉起服务，看门狗 17:05:06 判定无响应把它杀掉重启，
 // 同步应用的启动校验观察到进程被带走 → 误报「与当前服务不兼容」并回退，再点一次才成功）。
 // 与 service_supervisor.go 的让位规则一致：谁在改服务，谁负责把它拉回来。
 func watchdogLetAnotherOperationFinish() bool {
-	return harnessOpBusy.Load() || bootReadyWaitBusy.Load() || pluginBatchRunning() ||
+	return pendingApplyActive.Load() || harnessOpBusy.Load() || bootReadyWaitBusy.Load() || pluginBatchRunning() ||
 		importRestoreRunning() || accountApplyBusy()
 }
 

@@ -201,6 +201,7 @@ func setLaunchTarget(v string) {
 	}[target])
 	launchTargetPref = target
 	launchMismatchAck = "" // 显式设置：之前「保持现状」的确认不再适用（下次不符时重新询问）
+	pendingHarnessDropIfModeMismatch()
 	// 显式切换即当前生效方式：同步漂移检测基线，避免 2 秒轮询的 checkLaunchTargetDrift 把这次
 	// 主动切换误判成「桌面端被卸载后的回退」，再叠一次「是否现在启动后台服务」询问
 	//（2026-09-28 现场：下拉切回 Web UI 时该询问与端口询问叠成多窗口）。
@@ -720,6 +721,10 @@ func startUpdateApplyWithUI(rel *latestRelease) {
 // CancelUpdate 取消进行中的更新（前端 splash 视图「取消更新」按钮）。
 func (a *App) CancelUpdate() {
 	logUI("取消更新", "")
+	if pendingApplyActive.Load() {
+		pendingApplyCancel.Store(true) // 当前条目结束后停止；已完成项保留
+		return
+	}
 	cancelActiveUpdate()
 }
 
@@ -890,17 +895,17 @@ func (a *App) RemovePlugin(id string) {
 	pluginOpStage(id, "remove")
 }
 
-// ApplyPendingPluginChanges 应用全部待应用变更（关于页「立即应用」）：整批只停一次服务、
-// 只做一次启动校验，失败项各自回退。返回是否受理。
+// ApplyPendingPluginChanges 应用全部待应用变更（关于页「立即应用」）：Harness 先、插件后。
+// 返回是否受理。
 func (a *App) ApplyPendingPluginChanges() bool {
 	if shotMode {
 		return false
 	}
-	logUI("应用待应用插件变更", fmt.Sprintf("%d 项", pluginPendingCount()))
+	logUI("应用待应用变更", fmt.Sprintf("%d 项", pendingChangeCount()))
 	if appCtx != nil {
 		wruntime.WindowShow(appCtx)
 	}
-	ok, why := pluginOpApplyPending()
+	ok, why := pendingApplyStart()
 	if !ok && why != "" {
 		showMessageBox(why, appName)
 	}
@@ -1777,15 +1782,21 @@ func askApplyPendingBeforeHide() bool {
 	if shotMode || appCtx == nil {
 		return false
 	}
-	n := pluginPendingCount()
-	if n == 0 || pluginBatchRunning() {
+	total := pendingChangeCount()
+	if total == 0 || pluginBatchRunning() || pendingApplyActive.Load() {
 		return false
 	}
-	if !askApplyPendingPlugins(n) {
+	harnessKind := ""
+	if h := pendingHarnessSnapshot(); h != nil && h.Mode == launchTargetDesktop {
+		harnessKind = launchTargetDesktop
+	} else if pendingHarnessCount() > 0 {
+		harnessKind = accountPluginProfile
+	}
+	if !askApplyPendingChanges(total, harnessKind) {
 		return false
 	}
-	packageOps := pluginPendingHasPackageOps()
-	ok, why := pluginOpApplyPending()
+	packageOps := pluginPendingHasPackageOps() || pendingHarnessCount() > 0
+	ok, why := pendingApplyStart()
 	if !ok && why != "" {
 		showMessageBox(why, appName)
 		return false

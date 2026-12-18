@@ -53,6 +53,7 @@
       reason: T(p.reason), disabledReason: T(p.disabledReason), skippedReason: T(p.skippedReason),
     })),
     GetPendingPluginChanges: async () => [],
+    GetPendingHarnessUpdate: async () => null,
     CheckPluginUpdate: async (id) => {
       const p = D.plugins.find((x) => x.id === id || x.name === id) || { name: id };
       const latest = p.name === "chat-billing" ? "1.4.0" : (p.version || "");
@@ -62,6 +63,7 @@
     CheckHarnessUpdate: async () => ({ current: D.harnessVersion, latest: D.harnessVersion, hasUpdate: false, note: "", error: "" }),
     StartPluginUpdate: noop, RemovePlugin: noop, EnablePlugin: noop, ApplyLocalPluginUpdate: noop,
     DiscardPendingPluginChange: async () => true, DiscardAllPendingPluginChanges: async () => 0,
+    StageHarnessUpdate: async () => "", DiscardPendingHarnessUpdate: async () => true,
     ApplyPendingPluginChanges: async () => true, RepairPluginSessionEvents: async () => ({ ok: true, files: 0, events: 0, remainingSessions: 0, remainingEvents: 0, reason: "" }),
     PickLocalPluginPath: async () => ({ error: "", canceled: true, path: "", version: "", current: "", relation: "" }),
     StartUpdate: noop, StartHarnessUpdate: noop, CancelUpdate: noop,

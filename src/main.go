@@ -149,6 +149,8 @@ type appConfig struct {
 	// PendingPluginOps 待应用的插件变更（更新/删除/启用）：点击后只登记，等用户在关闭设置窗口时
 	// 确认、或在关于页点「立即应用」才执行（整批一次重启）。跨托盘重启保留，见 plugin_batch.go。
 	PendingPluginOps []pendingPluginOp `json:"pendingPluginOps,omitempty"`
+	// PendingHarnessUpdate 待应用的 Harness 更新：与插件待应用一起在「立即应用」时执行（Harness 先）。
+	PendingHarnessUpdate *pendingHarnessUpdate `json:"pendingHarnessUpdate,omitempty"`
 	// LaunchTarget 托盘「打开」的默认启动方式：auto（跟随检测，默认）| web | desktop。
 	// auto 时「装了官方桌面端就用桌面端」，web/desktop 为用户的显式选择（桌面端缺失时
 	// desktop 自动回退 web）。同时决定设置页「版本 / 检查更新 / 更新 / 重置」作用于哪个
@@ -278,6 +280,9 @@ func applyConfigFile(cfg *appConfig, path string) {
 	if len(f.PendingPluginOps) > 0 {
 		cfg.PendingPluginOps = f.PendingPluginOps
 	}
+	if f.PendingHarnessUpdate != nil {
+		cfg.PendingHarnessUpdate = f.PendingHarnessUpdate
+	}
 	if len(f.TrustedHosts) > 0 {
 		cfg.TrustedHosts = f.TrustedHosts
 	}
@@ -374,6 +379,7 @@ func currentConfig() appConfig {
 		AccountAPIBase:        accountAPIBaseGlobal,
 		Proxy:                 proxyConfigValueOf(),
 		PendingPluginOps:      pluginPendingOps(),
+		PendingHarnessUpdate:  pendingHarnessForConfig(),
 		LaunchTarget:          launchTargetPref,
 		LaunchMismatchAck:     launchMismatchAck,
 		DesktopUnofficialFeed: desktopUnofficialFeedOverride,
@@ -766,6 +772,7 @@ func main() {
 	log.Printf("[i18n] language pref=%q system=%s → curLang=%s", cfg.Language, detectSystemLang(), curLang)
 	// 待应用的插件变更随 config 持久化：先存下，等插件列表可用（onStartup）时逐条校验载入。
 	pendingPluginOpsFromConfig = cfg.PendingPluginOps
+	pendingHarnessFromConfig = cfg.PendingHarnessUpdate
 	// 登录态（account.json）与待上报操作记录：只读载入，不阻塞启动。
 	initAccountState()
 	// 文件同步清单（filesync.json）：同样只读载入，联网与扫描在后台循环里做。
@@ -1039,12 +1046,17 @@ var pendingPluginOpsFromConfig []pendingPluginOp
 // loadStartupPendingPluginOps 载入上次运行登记的待应用插件变更（跨托盘重启保留「变更未生效」提示）：
 // 逐条按当前插件列表校验，失效条目录入后丢弃并回写配置。
 func loadStartupPendingPluginOps() {
-	if shotMode || len(pendingPluginOpsFromConfig) == 0 {
+	if shotMode {
 		return
 	}
-	if dropped := loadPendingPluginOps(pendingPluginOpsFromConfig); dropped > 0 {
+	dropped := 0
+	if len(pendingPluginOpsFromConfig) > 0 {
+		dropped += loadPendingPluginOps(pendingPluginOpsFromConfig)
+	}
+	dropped += loadPendingHarnessFromConfig()
+	if dropped > 0 {
 		saveCurrentConfig()
-		log.Printf("startup: dropped %d stale pending plugin op(s)", dropped)
+		log.Printf("startup: dropped %d stale pending op(s)", dropped)
 	}
 }
 

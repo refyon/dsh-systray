@@ -36,6 +36,7 @@ const state = {
   plugFilter: "",       // 插件过滤关键字（输入防抖后）
   plugState: {},        // name → {note,noteTone,upLatest,upShow}：滚动/过滤重渲染后恢复行内状态
   plugPending: [],      // [{id,name,op}]：已登记待应用的插件变更（需重启服务才生效）
+  harnessPending: null, // 已登记待应用的 Harness 更新（含目标版本）
   moduleCheck: { systray: null, harness: null }, // {key,args,tone}：检查更新结论，语言切换后按新语言重画
   plugTimer: null,      // 过滤防抖计时器
   updateProgress: null, // {text, pct} 更新进度
@@ -126,7 +127,7 @@ const I18N_EN = {
   btnProjIssues: "Report an issue",
   plugFilterPh: "Filter plugins (name / source / version)…",
   plugEmpty: "No plugins installed",
-  btnDiscardAllPending: "Undo all", btnApplyPending: "Apply now",
+  btnDiscardAllPending: "Undo all", btnApplyPending: "Apply now", btnUndo: "Undo",
   btnRefresh: "Refresh", btnClear: "Clear",
   logPathCopyHint: "Click to copy the log file path",
   btnAddDir: "Add folders…", btnExport: "Export…",
@@ -291,6 +292,10 @@ const I18N_DYN = {
   "有 {0} 项变更尚未生效：{1}{2}": "{0} change(s) not applied yet: {1}{2}",
   "等 {0} 项": " and {0} in total",
   "待应用：{0}（{1}）": "Pending: {0} ({1})",
+  "待应用：更新到 {0}": "Pending: update to {0}",
+  "Harness 更新": "Harness update",
+  "无法加入待应用：{0}": "Cannot add to pending: {0}",
+  "应用时会自动退出正在运行的桌面端。": "The running desktop app will quit when applied.",
   "正在删除插件…": "Removing plugin…",
   "无法更新：{0}": "Update failed: {0}",
   "更新失败：{0}": "Update failed: {0}",
@@ -1492,7 +1497,7 @@ async function runModuleCheck(which) {
     // 检查结果只给结论（不再附详细说明），细节看下方版本号与日志
     if (m.hasUpdate) {
       setModuleCheck(which, msg("有新版本 {0}", vtag(m.latest)), "ok");
-      upBtn.classList.remove("hidden");
+      if (!(which === "harness" && state.harnessPending)) upBtn.classList.remove("hidden");
     } else {
       setModuleCheck(which, msg("已是最新（当前 {0}）", vtag(m.current || m.latest) || "—"), "");
     }
@@ -1514,9 +1519,26 @@ function setModuleCheck(which, m, tone) {
 function renderModuleCheck(which) {
   const hintEl = $("hint-" + which);
   if (!hintEl) return;
+  if (which === "harness" && state.harnessPending) {
+    hintEl.className = "update-note";
+    hintEl.textContent = fmt("待应用：更新到 {0}", vtag(state.harnessPending.target));
+    return;
+  }
   const m = state.moduleCheck[which];
   hintEl.className = "update-note" + (m && m.tone ? " " + m.tone : "");
   hintEl.textContent = m ? msgText(m) : "";
+}
+
+/** renderHarnessPending 待应用 Harness 项的行内态：「撤销」与待应用文案（替代检查结论）。 */
+function renderHarnessPending() {
+  const hp = state.harnessPending;
+  const undo = $("btn-undo-harness");
+  if (undo) undo.classList.toggle("hidden", !hp);
+  if (hp) {
+    const up = $("btn-harness-update");
+    if (up) up.classList.add("hidden");
+  }
+  renderModuleCheck("harness");
 }
 
 /** 复位单模块检查结果（通道开关切换后调用，避免残留过期状态误导）。systray 与 harness 各自独立。 */
@@ -1572,56 +1594,70 @@ function wireAbout() {
     bindings().StartUpdate();
     showSplash("update", tr("正在准备更新…"));
   });
-  // Harness 更新：确认后执行（进度走 splash，失败自动回退）。
-  // desktop 启动方式下更新的是桌面端（官方/第三方构建），确认全部走内部弹层，不再弹系统对话框。
+  // Harness 更新：登记为待应用；desktop 先按更新源（官方/第三方构建）选择。
   $("btn-harness-update").addEventListener("click", async () => {
     const desktop = !!(state.cfg && state.cfg.launchResolved === "desktop");
-    $("btn-harness-update").disabled = true;
+    const btn = $("btn-harness-update");
+    btn.disabled = true;
     try {
-      if (!desktop) {
-        const ok = await confirmDialog("更新 DeepSeek Harness？", "更新期间服务会短暂重启，失败会自动回退。确认开始更新吗？", "开始更新");
-        if (ok) await bindings().StartHarnessUpdate();
-        return;
-      }
-      showModalLoading(tr("更新桌面端"), tr("正在查询最新版本"));
-      let plan = null;
-      try {
-        plan = await bindings().GetDesktopUpdatePlan();
-      } catch (e) {
+      let source = "";
+      if (desktop) {
+        showModalLoading(tr("更新桌面端"), tr("正在查询最新版本"));
+        let plan = null;
+        try {
+          plan = await bindings().GetDesktopUpdatePlan();
+        } catch (e) {
+          closeModal();
+          await infoDialog(tr("更新桌面端"), fmt("检查桌面端更新失败：{0}", e && e.message ? e.message : e), tr("确定"));
+          return;
+        }
         closeModal();
-        await infoDialog(tr("更新桌面端"), fmt("检查桌面端更新失败：{0}", e && e.message ? e.message : e), tr("确定"));
+        if (!plan || plan.error) {
+          await infoDialog(tr("更新桌面端"), (plan && plan.error) || tr("检查桌面端更新失败"), tr("确定"));
+          return;
+        }
+        if (plan.upToDate) {
+          await infoDialog(tr("更新桌面端"), fmt("已是最新版本（{0}）", vtag(plan.current || plan.latest) || "—"), tr("确定"));
+          return;
+        }
+        source = "official";
+        if (plan.useUnofficial) {
+          const msg = fmt("官方已停止 Intel Mac 版本更新（官方 Intel 最新为 {0}），第三方自动构建已更新到 {1}。", vtag(plan.official || "—"), vtag(plan.latest || "—"))
+            + "\n\n" + tr("应用时会自动退出正在运行的桌面端。");
+          const choice = await confirmDialog3(
+            tr("更新桌面端"), msg, tr("下载第三方构建"), tr("改用官方版本"),
+            { link: { url: plan.sourceUrl, label: tr("在 GitHub 查看构建详情") }, okClass: "btn btn-primary" },
+          );
+          if (choice === "ok") source = "unofficial";
+          else if (choice === "skip") source = "official";
+          else return;
+        }
+      }
+      const err = await bindings().StageHarnessUpdate(source);
+      if (err) {
+        if (desktop) await infoDialog(tr("更新桌面端"), err, tr("确定"));
+        else setModuleCheck("harness", msg("无法加入待应用：{0}", err), "err");
         return;
       }
-      closeModal();
-      if (!plan || plan.error) {
-        await infoDialog(tr("更新桌面端"), (plan && plan.error) || tr("检查桌面端更新失败"), tr("确定"));
-        return;
-      }
-      if (plan.upToDate) {
-        await infoDialog(tr("更新桌面端"), fmt("已是最新版本（{0}）", vtag(plan.current || plan.latest) || "—"), tr("确定"));
-        return;
-      }
-      if (plan.useUnofficial) {
-        const msg = fmt("官方已停止 Intel Mac 版本更新（官方 Intel 最新为 {0}），第三方自动构建已更新到 {1}。", vtag(plan.official || "—"), vtag(plan.latest || "—"))
-          + "\n\n" + tr("桌面端正在运行时会先自动退出。");
-        const choice = await confirmDialog3(
-          tr("更新桌面端"), msg, tr("下载第三方构建"), tr("改用官方版本"),
-          { link: { url: plan.sourceUrl, label: tr("在 GitHub 查看构建详情") }, okClass: "btn btn-primary" },
-        );
-        if (choice === "ok") await bindings().StartDesktopUpdateFrom("unofficial");
-        else if (choice === "skip") await bindings().StartDesktopUpdateFrom("official");
-        return;
-      }
-      const ok = await confirmDialog(
-        tr("更新官方桌面端？"),
-        tr("将下载官方安装包（校验后）并启动安装向导；桌面端正在运行时将自动退出。确认开始吗？"),
-        tr("开始更新")
-      );
-      if (ok) await bindings().StartDesktopUpdateFrom("official");
+      await loadPendingChanges();
     } finally {
-      $("btn-harness-update").disabled = false;
+      btn.disabled = false;
     }
   });
+  const undoHarness = $("btn-undo-harness");
+  if (undoHarness) {
+    undoHarness.addEventListener("click", async () => {
+      undoHarness.disabled = true;
+      try {
+        await bindings().DiscardPendingHarnessUpdate();
+        state.harnessPending = null;
+        resetModuleCheck("harness");
+        await loadPendingChanges();
+      } finally {
+        undoHarness.disabled = false;
+      }
+    });
+  }
 
   // 插件过滤：输入防抖后重渲染（大量插件时快速定位）
   const filterEl = $("plug-filter");
@@ -1699,11 +1735,20 @@ async function loadPlugins() {
 async function loadPendingChanges() {
   const a = bindings();
   if (!a) return;
+  const hadHarnessPending = !!state.harnessPending;
   try {
     state.plugPending = (await a.GetPendingPluginChanges()) || [];
   } catch (e) {
     state.plugPending = [];
   }
+  try {
+    state.harnessPending = typeof a.GetPendingHarnessUpdate === "function"
+      ? ((await a.GetPendingHarnessUpdate()) || null) : null;
+  } catch (e) {
+    state.harnessPending = null;
+  }
+  if (hadHarnessPending && !state.harnessPending) resetModuleCheck("harness");
+  renderHarnessPending();
   renderPendingBanner();
 }
 
@@ -1716,7 +1761,9 @@ function renderPendingBanner() {
   const text = $("plug-pending-text");
   if (!box || !text) return;
   const items = state.plugPending || [];
-  if (!items.length) {
+  const hp = state.harnessPending;
+  const total = items.length + (hp ? 1 : 0);
+  if (!total) {
     box.classList.add("hidden");
     text.textContent = "";
     return;
@@ -1725,10 +1772,11 @@ function renderPendingBanner() {
   const removes = items.filter((p) => p.op === "remove").length;
   const enables = items.length - updates - removes;
   const parts = [];
+  if (hp) parts.push(tr("Harness 更新"));
   if (updates) parts.push(fmt("{0} 项更新", updates));
   if (removes) parts.push(fmt("{0} 项删除", removes));
   if (enables) parts.push(fmt("{0} 项启用", enables));
-  let line = fmt("有 {0} 项变更尚未生效（{1}）", items.length, parts.join(" · ")) + " " + pendingEffectText();
+  let line = fmt("有 {0} 项变更尚未生效（{1}）", total, parts.join(" · ")) + " " + pendingEffectText();
   // 删除类变更若检测到会话数据风险，横幅只报数量（逐条警示与「修复会话」在下方插件行内）
   const risky = items.filter((p) => p.op === "remove" && p.risk && p.risk.sessions > 0).length;
   if (risky) line += " " + fmt("（{0} 项删除会导致历史会话无法打开，可在行内先「修复会话」）", risky);

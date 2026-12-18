@@ -870,11 +870,18 @@ func askUpdateHarness(newVer, curVer string) bool {
 	return strings.Contains(out, updLabel)
 }
 
-// askApplyPendingPlugins 关闭/隐藏设置窗口前询问是否立即应用待应用的插件变更（更新/删除/启用
-// 需要重启服务才生效）：true=立即应用并重启。
-func askApplyPendingPlugins(n int) bool {
+// askApplyPendingChanges 关闭/隐藏设置窗口前询问是否立即应用待应用变更（Harness 更新/插件变更）：
+// true=立即应用。harnessKind：""=无，web=Harness 更新，desktop=桌面端更新。
+func askApplyPendingChanges(n int, harnessKind string) bool {
 	msg := TF("有 %d 项插件变更尚未应用。是否现在应用并重启服务？", n)
 	applyLabel := T("立即应用并重启")
+	if harnessKind == "desktop" {
+		msg = TF("有 %d 项变更尚未应用（含桌面端更新）。是否现在应用？", n)
+		applyLabel = T("立即应用")
+	} else if harnessKind != "" {
+		msg = TF("有 %d 项变更尚未应用（含 Harness 更新）。是否现在应用？", n)
+		applyLabel = T("立即应用")
+	}
 	script := fmt.Sprintf(`display dialog "%s" with title "%s" buttons {%q, %q} default button %q`,
 		escapeAppleScript(msg), appName, T("稍后"), applyLabel, applyLabel)
 	out, err := runAppleScript(script)

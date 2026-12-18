@@ -406,6 +406,7 @@ input { font-family: inherit; }
 }
 .update-note.err { color: var(--danger); }
 .update-note.ok { color: var(--ok); }
+.about-divider { border-top: 1px solid var(--border); margin: var(--sp-4) 0 var(--sp-2); }
 
 /* 帮助页项目入口行：提示与按钮同排，不画分隔线（与卡片内其他行一致） */
 .help-links { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-3); }
@@ -431,18 +432,22 @@ input { font-family: inherit; }
 .plug-filter::placeholder { color: var(--muted); }
 .plug-filter:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
 
-/* 待应用变更提示条（关于页）：只显示待生效数量 + 「全部撤销」/「立即应用」，单行不占高度；
-   变更条目本身在下方插件列表里（行内显示「待应用」与逐条「撤销」）。 */
+/* 待应用变更提示条（合并卡片顶部公共条）：只显示待生效数量 + 「全部撤销」/「立即应用」；
+   条目状态与逐条「撤销」在各自行内。吸顶：列表滚动时仍可见。 */
 .plug-pending {
+  position: sticky;
+  top: 0;
+  z-index: 5;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
-  margin-top: var(--sp-3);
+  margin-top: 0;
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--warn);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
+  box-shadow: var(--shadow-sm);
 }
 .plug-pending-actions { display: flex; gap: var(--sp-2); flex-shrink: 0; }
 .plug-pending-text { font-size: var(--fs-xs); color: var(--warn); line-height: 1.5; min-width: 0; }
