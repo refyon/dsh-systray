@@ -336,7 +336,7 @@ func runHarnessResetFlow(clearSessions, clearPlugins bool, reqTarget string, pop
 			log.Printf("reset: restore backup dir failed, leftover at %s", bakDir)
 		}
 	}
-	splash.Update(fmt.Sprintf("正在全新安装 %s…（原目录文件已清空）", withV(target)), 0.55)
+	splash.Update(fmt.Sprintf("正在全新安装 %s…", withV(target)), 0.55)
 	// 整族钉版：家族包名取自被替换下来的原目录（锁文件/已装包），把整族锁到目标版本——只钉
 	// 根包时 pnpm 会顺着 caret 范围选中上游半发布的新版本，随后在其缺失依赖上整次失败。
 	family := harnessFamilyNames(bakDir)
